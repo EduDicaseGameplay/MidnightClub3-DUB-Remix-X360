@@ -18,9 +18,13 @@ It's not an emulator and it's not backward compatibility. The game's x86 code is
 - The sound mixer reads each mono voice only once per sample, which made it about 28% lighter on the console. That helps most on busy streets, where 20 or more sounds play at once.
 - The cars in the garage sit on the floor again. Before, they sank into it and shook: the garage ran its extra physics steps on the world only, without the car's own update, so gravity won over the suspension. Each extra step now runs both, and the 60 steps the game uses to settle a car on show use the original 1/60 of a second.
 - The music decoder (WMA) is lighter: its heaviest parts now run as native code, with the same result as the original. On the console each block of music costs about half of what it did, so menus, the garage and song changes stutter much less.
+- Races are smoother: the game's other threads no longer wait behind the sound mixer to run, which held the main thread back whenever many cars were close, like at the start. On my console that gave about 20% more fps in races.
+- No more freeze right before the finish line. It was the song change: the music decoder kept decoding packets that were thrown away right after.
+- Deleting a profile and creating another with the same name works again.
+- The speed blur is softer by default (0.3 in `desfoque.txt`; 1 is the original, 0 turns it off).
 - Performance on a real console is in the table below.
 - The intro videos at boot (Rockstar, Rockstar San Diego and the game's opening) play, and so do the tutorial videos.
-- I haven't tested the whole career, saving and loading, or replays on the console yet.
+- Saving and loading profiles work on the console. I haven't tested the whole career or replays yet.
 
 ## Performance
 
@@ -28,10 +32,10 @@ Measured on my RGH console, 720p, with the default `trafego.txt` and `lod.txt`. 
 
 | Where | FPS |
 |---|---|
-| Menus and boot screens | 20 to 30 |
-| Light streets (open areas, little around) | 15 to 18 |
-| Medium streets | 12 to 15 |
-| Heavy streets (downtown, many buildings and traffic) | 9 to 11 |
+| Menus and boot screens | 25 to 30 |
+| Light streets (open areas, little around) | 16 to 20 |
+| Medium streets | 13 to 16 |
+| Heavy streets (downtown, many buildings and traffic) | 10 to 12 |
 
 The game was made for 30 fps on the original Xbox. Here the CPU is the limit: the translated x86 code runs slower on the 360's PowerPC than the original did on its own CPU. The short physics steps cost a few milliseconds per frame, but they're what keeps the cars stable and the controls right in real time.
 

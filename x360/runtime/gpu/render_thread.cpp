@@ -30,6 +30,9 @@
 #define DIRTY_MARKS 1
 #endif
 
+// xdk/d3d8.cpp: the draw path optimizations (game:\ab_test.txt switches them every 10 s, game:\otim_off.txt turns them off)
+extern bool g_perf_opt;
+
 namespace gpu {
 
 namespace {
@@ -200,6 +203,7 @@ public:
         memset(recent_headers_, 0, sizeof(recent_headers_));
         memset(recent_uses_, 0, sizeof(recent_uses_));
         memset(slots_, 0, sizeof(slots_));
+        check_copies_ = check_bad_copies_ = check_uses_ = check_bad_uses_ = 0;
         // the ranges cut at the 64 byte pieces of State: what a marked piece sends
         seg_first_.assign(State::kDirtyWords * 32 + 1, 0);
         for (size_t piece = 0; piece < State::kDirtyWords * 32; piece++) {
@@ -242,6 +246,10 @@ public:
         // the title's thread is the one that makes the device
         XSetThreadProcessor(GetCurrentThread(), kTitleCore);
         LOGI("render thread: the title's thread moves to hardware thread %d", kTitleCore);
+        // MC3 (2026-12-06): with a core of its own it waits for the guest lock spinning up to 2 ms instead of sleeping on
+        // its event, as JSRF-22 (being woken by the system on every turn cost 12-20% of JSRF's title thread in a race on
+        // the console). JSRF calls this from its frame step; MC3 never did. Switched with g_perf_opt (guestlock.cpp)
+        kernel::GuestSpinHere();
         ring_ = mem::AllocSystem(kHeaderRing, 64);
         if (!ring_) LOGE("render thread: no guest memory for header copies, headers are read late");
         cur_ = NewBatch();
@@ -375,6 +383,9 @@ public:
                  double(record_tb_) * per, double(state_tb_) * per, kDirtyMarks ? "marked" : "scan", double(ranges_tb_) * per,
                  double(warm_tb_) * per, double(headers_tb_) * per, double(marked_) / frames_, double(wait_tb_) * per,
                  missed_, missed_bytes_, merged_);
+            if (RtCheck())
+                LOGI("render thread: check (rtcheck.txt): %u header copies, %u not the header; %u busy questions, %u differ",
+                     check_copies_, check_bad_copies_, check_uses_, check_bad_uses_);
             merged_ = 0;
             record_tb_ = wait_tb_ = state_tb_ = ranges_tb_ = warm_tb_ = headers_tb_ = 0;
             marked_ = missed_ = missed_bytes_ = 0;
@@ -418,10 +429,14 @@ public:
     bool FencePending(uint32_t fence) { return fence > done_.load(); }
     void WaitFence(uint32_t fence) { Wait(fence); }
     bool Busy(uint32_t resource) {
+        FlushUses();
+        if (RtCheck()) CheckUse(resource);
         std::unordered_map<uint32_t, uint64_t>::iterator it = last_use_.find(resource);
         return it != last_use_.end() && it->second > done_.load();
     }
     void WaitResource(uint32_t resource) {
+        FlushUses();
+        if (RtCheck()) CheckUse(resource);
         std::unordered_map<uint32_t, uint64_t>::iterator it = last_use_.find(resource);
         if (it != last_use_.end()) Wait(it->second);
     }
@@ -494,32 +509,89 @@ private:
         uint32_t header;
         HeaderCopy* copy;
         uint64_t* use;
+        // MC3 (2026-12-01): the copy as this binding last returned it, and the batch of its last draw, kept in the slot.
+        // A draw that keeps its bindings then touches neither map node: those elements are spread over the heap, a cache
+        // miss each on the console, for every texture and stream of every draw (the "headers" time of the log, ~2 us a
+        // draw in the race). With g_perf_opt off, both go through the maps as before.
+        uint32_t at;
+        uint64_t made;
+        uint32_t bytes[kHeaderBytes / 4];
+        uint64_t use_id;  // the batch of the last draw, not yet in *use (FlushUse)
+        bool held;        // at, made and bytes are this binding's
     };
     uint32_t HeaderAt(int slot, uint32_t header) {
         if (!header || !ring_) return header;
         BindSlot& b = slots_[slot];
         if (b.header != header || !b.copy) {
+            if (b.header != header) {
+                FlushUse(b);
+                b.use = NULL;
+            }
             b.header = header;
             b.copy = &headers_[header];
-            b.use = NULL;
+            b.held = false;
         }
-        return Renew(*b.copy, header);
+        if (!g_perf_opt) {
+            b.held = false;
+            return Renew(*b.copy, header);
+        }
+        uint32_t now[kHeaderBytes / 4];
+        ReadHeader(header, now);
+        // what Renew would return: the copy's bytes still the header's and the copy not overwritten in the ring
+        if (b.held && !Differ(b.bytes, now) && ring_pos_ - b.made < kHeaderRing / 2) {
+            if (RtCheck()) CheckCopy(b.at, now);
+            return b.at;
+        }
+        b.at = RenewFrom(*b.copy, now);
+        b.made = b.copy->made;
+        memcpy(b.bytes, now, kHeaderBytes);
+        b.held = true;
+        if (RtCheck()) CheckCopy(b.at, now);
+        return b.at;
     }
 
-    uint32_t Renew(HeaderCopy& c, uint32_t header) {
-        // vertex buffer, index buffer and palette headers are 12 bytes: reading 20 can run off the end of the heap
+    // MC3 (2026-12-01): game:\rtcheck.txt checks the slot copies and the deferred uses against what they replace: the
+    // copy a draw gets holds the header as it is now, and Busy/WaitResource see the batch the immediate writes give
+    static bool RtCheck() {
+        static const bool on = GetFileAttributesA("game:\\rtcheck.txt") != DWORD(-1);
+        return on;
+    }
+    void CheckCopy(uint32_t at, const uint32_t* now) {
+        check_copies_++;
+        if (memcmp(kernel::HostPtr(at), now, kHeaderBytes) != 0 && ++check_bad_copies_ <= 8)
+            LOGI("render thread: check: the copy at %08X is not the header as it is now", at);
+    }
+    void CheckUse(uint32_t resource) {
+        check_uses_++;
+        std::unordered_map<uint32_t, uint64_t>::iterator a = last_use_.find(resource), b = shadow_use_.find(resource);
+        const uint64_t got = a == last_use_.end() ? 0 : a->second, want = b == shadow_use_.end() ? 0 : b->second;
+        if (got != want && ++check_bad_uses_ <= 8)
+            LOGI("render thread: check: resource %08X last used by batch %llu, the immediate writes say %llu", resource,
+                 (unsigned long long)got, (unsigned long long)want);
+    }
+
+    // vertex buffer, index buffer and palette headers are 12 bytes: reading 20 can run off the end of the heap
+    static void ReadHeader(uint32_t header, uint32_t* now) {
         const uint8_t* p = static_cast<const uint8_t*>(kernel::HostPtr(header));
         const uint32_t type = kernel::R32(header) & 0x70000;  // 0 vertex, 0x10000 index, 0x30000 palette
-        uint32_t now[kHeaderBytes / 4];
         memcpy(now, p, 12);
         if (type < 0x20000 || type == 0x30000) {
             now[3] = now[4] = 0;
         } else {
             memcpy(now + 3, p + 12, 8);
         }
-        const uint32_t* had = reinterpret_cast<const uint32_t*>(c.bytes);
-        if (c.made && !((had[0] ^ now[0]) | (had[1] ^ now[1]) | (had[2] ^ now[2]) | (had[3] ^ now[3]) | (had[4] ^ now[4])) &&
-            ring_pos_ - c.made < kHeaderRing / 2)
+    }
+    static bool Differ(const uint32_t* a, const uint32_t* b) {
+        return ((a[0] ^ b[0]) | (a[1] ^ b[1]) | (a[2] ^ b[2]) | (a[3] ^ b[3]) | (a[4] ^ b[4])) != 0;
+    }
+
+    uint32_t Renew(HeaderCopy& c, uint32_t header) {
+        uint32_t now[kHeaderBytes / 4];
+        ReadHeader(header, now);
+        return RenewFrom(c, now);
+    }
+    uint32_t RenewFrom(HeaderCopy& c, const uint32_t* now) {
+        if (c.made && !Differ(reinterpret_cast<const uint32_t*>(c.bytes), now) && ring_pos_ - c.made < kHeaderRing / 2)
             return c.at;
         c.at = Scratch(now, kHeaderBytes);
         c.made = ring_pos_;
@@ -682,18 +754,35 @@ private:
             r.value = &last_use_[header];
         }
         *r.value = cur_->id;
+        if (RtCheck()) shadow_use_[header] = cur_->id;
     }
     void UseAt(int slot, uint32_t header) {
         if (!header) return;
+        if (RtCheck()) shadow_use_[header] = cur_->id;
         BindSlot& b = slots_[slot];
         if (b.header != header || !b.use) {
             if (b.header != header) {
+                FlushUse(b);
                 b.header = header;
                 b.copy = NULL;
+                b.held = false;
             }
             b.use = &last_use_[header];
         }
-        *b.use = cur_->id;
+        if (g_perf_opt) {
+            b.use_id = cur_->id;  // into last_use_ when the binding changes or Busy/WaitResource ask (FlushUses)
+        } else {
+            *b.use = cur_->id;
+            b.use_id = 0;
+        }
+    }
+    // a slot's last draw into last_use_; ids only grow, and another path (Use, another slot) may have put a later one
+    void FlushUse(BindSlot& b) {
+        if (b.use_id && b.use && *b.use < b.use_id) *b.use = b.use_id;
+        b.use_id = 0;
+    }
+    void FlushUses() {
+        for (int i = 0; i < kSlots; i++) FlushUse(slots_[i]);
     }
     void Written(const Surface& s) {
         if (!s.header) return;
@@ -846,6 +935,8 @@ private:
     Batch* cur_;
     State sent_;  // the state as the render thread will have it
     std::unordered_map<uint32_t, uint64_t> last_use_;
+    std::unordered_map<uint32_t, uint64_t> shadow_use_;  // game:\rtcheck.txt: last_use_ as the immediate writes make it
+    uint32_t check_copies_, check_bad_copies_, check_uses_, check_bad_uses_;
     std::unordered_set<uint32_t> written_;  // surfaces drawn since their last read-back, by data address
     uint64_t next_id_, last_present_;
 

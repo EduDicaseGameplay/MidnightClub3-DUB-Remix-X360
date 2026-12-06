@@ -5,6 +5,7 @@
 #include <ctype.h>
 #include <map>
 #include <stdio.h>
+#include <string.h>
 
 #include "core/input.h"
 #include "host.h"
@@ -76,6 +77,34 @@ void MakeDirs(const std::string& p) {
     MakeDirs(Parent(p));
     CreateDirectoryA(p.c_str(), NULL);
 }
+// MC3 (2026-11-30): a save folder left by a delete of earlier builds (see ~File): nothing inside, or only an empty
+// SaveMeta.xbx. XCreateSaveGame (0x324A2B) makes the folder with FILE_CREATE; when it is there already it opens
+// SaveMeta.xbx with OPEN_ALWAYS to compare the name (0x32494F), which creates it empty, finds no 0xFEFF mark and
+// returns ERROR_CANNOT_MAKE: "Could not create save", and the empty file stays. A real save always has its name in
+// SaveMeta.xbx. empty_meta gets that empty file, if there is one
+bool LeftoverSaveDir(const std::string& p, std::string* empty_meta) {
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA((p + "\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return true;
+    bool leftover = true;
+    do {
+        if (!strcmp(fd.cFileName, ".") || !strcmp(fd.cFileName, "..")) continue;
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && _stricmp(fd.cFileName, "SaveMeta.xbx") == 0 &&
+            fd.nFileSizeHigh == 0 && fd.nFileSizeLow == 0) {
+            *empty_meta = p + "\\" + fd.cFileName;
+            continue;
+        }
+        leftover = false;
+    } while (leftover && FindNextFileA(h, &fd));
+    ::FindClose(h);  // a macro for CloseHandle in the XDK: kernel::CloseHandle would be taken
+    return leftover;
+}
+// the console's save and title data folders (U: and T:)
+bool IsSaveArea(const std::string& p) {
+    std::string u = p;
+    for (size_t i = 0; i < u.size(); i++) u[i] = char(toupper((unsigned char)u[i]));
+    return u.find("\\UDATA\\") != std::string::npos || u.find("\\TDATA\\") != std::string::npos;
+}
 
 struct HostInfo {
     uint64_t time, size;
@@ -110,7 +139,13 @@ struct File : Object {
     File() : Object(kObjFile), fp(NULL), dir(false), pos(0), next(0), listed(false), delete_on_close(false) {}
     ~File() {
         if (fp) fclose(fp);
-        if (delete_on_close) DeleteFileA(host.c_str());
+        // MC3 (2026-11-30): a folder too. XDeleteSaveGame deletes the save's files and then its folder; DeleteFileA does
+        // not remove folders, so the folder of a deleted profile stayed, and a new profile of the same name (the folder
+        // name comes from it: U:\AE1A4832EEF6 for "Player 2") got "Could not create save" (console, 2026-11-30)
+        if (delete_on_close) {
+            if (dir) RemoveDirectoryA(host.c_str());
+            else DeleteFileA(host.c_str());
+        }
     }
 };
 
@@ -365,8 +400,19 @@ KERNEL_EXPORT(190, NtCreateFile, 9) {
             MakeDirs(host);
             info = 2;
         } else if (disposition == 2) {
-            IoStatus(iosb, kObjectNameCollision, 4);
-            return kObjectNameCollision;
+            // MC3 (2026-11-30): a save folder left by a delete of earlier builds (see ~File and LeftoverSaveDir) counts
+            // as gone, so the profiles deleted with them can be made again; only in the save areas, and only while
+            // there is no save in it
+            std::string empty_meta;
+            if (want_dir && IsSaveArea(host) && LeftoverSaveDir(host, &empty_meta)) {
+                if (!empty_meta.empty()) DeleteFileA(empty_meta.c_str());
+                LOGI("files: save folder %s left by an earlier delete%s, taken as new", name.c_str(),
+                     empty_meta.empty() ? "" : " (with an empty SaveMeta.xbx)");
+                info = 2;
+            } else {
+                IoStatus(iosb, kObjectNameCollision, 4);
+                return kObjectNameCollision;
+            }
         }
         if (!want_dir && (options & 0x40)) {
             IoStatus(iosb, kFileIsADirectory, 0);
@@ -376,6 +422,7 @@ KERNEL_EXPORT(190, NtCreateFile, 9) {
         f->host = host;
         f->xbox = Normalize(name);
         f->dir = true;
+        f->delete_on_close = (options & 0x1000) != 0;  // FILE_DELETE_ON_CLOSE (MC3, 2026-11-30: folders were never)
         W32(handle_out, NewHandle(f));
         IoStatus(iosb, kSuccess, info);
         return kSuccess;
@@ -462,6 +509,7 @@ KERNEL_EXPORT(202, NtOpenFile, 6) {
         if (!f->fp) f->fp = fopen(host.c_str(), "rb");
         if (!f->fp) return kAccessDenied;
     }
+    f->delete_on_close = (a[5] & 0x1000) != 0;  // OpenOptions FILE_DELETE_ON_CLOSE (MC3, 2026-11-30: was ignored)
     W32(handle_out, NewHandle(f));
     IoStatus(iosb, kSuccess, 1);
     return kSuccess;

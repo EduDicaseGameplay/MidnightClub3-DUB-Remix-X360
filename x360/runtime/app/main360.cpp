@@ -20,6 +20,7 @@ extern "C" volatile uint32_t g_prof_ring[];
 namespace game {
 void CycleFrameSkip();
 }
+void Mc3RoundSelfTest();  // game/mc3_crt.cpp
 namespace kernel {
 void LogRecentCalls(uint32_t id);
 }
@@ -51,11 +52,33 @@ const bool kWatch = false;
 // the title's code (dispatch: 4700 functions over 00011000..0013F770)
 const uint32_t kCodeLo = 0x00011000, kCodeHi = 0x00448000;  // MC3: .text to XPP (mcdub3-nx MC3_CODE_HI); JSRF ended at 0x18CB30
 
+// MC3 (2026-11-30): the function a return address came back from, read from the title's own x86 code in guest memory
+// (boot.cpp copies every section): a direct call (E8) gives its target, a call through the import table (FF 15) the
+// table entry with bit 31 set; any other indirect call, or a word on the stack that is no return address, gives 0
+uint32_t CalleeOf(uint32_t ra) {
+    if (ra < kCodeLo + 6 || ra >= kCodeHi || !mem::IsCommitted(ra - 6) || !mem::IsCommitted(ra - 1)) return 0;
+    const uint8_t* p = static_cast<const uint8_t*>(kernel::HostPtr(ra - 6));
+    if (p[1] == 0xE8) return ra + uint32_t(p[2] | p[3] << 8 | p[4] << 16 | uint32_t(p[5]) << 24);
+    if (p[0] == 0xFF && p[1] == 0x15) return 0x80000000u | uint32_t(p[2] | p[3] << 8 | p[4] << 16 | uint32_t(p[5]) << 24);
+    return 0;
+}
+// a word on the stack that a call left: the bytes before it are a call (direct, import, register or memory operand)
+bool IsReturnAddress(uint32_t v) {
+    if (v < kCodeLo + 6 || v >= kCodeHi || !mem::IsCommitted(v - 6) || !mem::IsCommitted(v - 1)) return false;
+    const uint8_t* p = static_cast<const uint8_t*>(kernel::HostPtr(v - 6));
+    return p[1] == 0xE8 || (p[0] == 0xFF && (p[1] == 0x15 || (p[1] & 0xF8) == 0x90)) || (p[4] == 0xFF && (p[5] & 0xF8) == 0xD0) ||
+           (p[3] == 0xFF && (p[4] & 0xF8) == 0x50);
+}
+
 // a sampling profiler of the guest threads: the innermost return address on each one's stack, about a thousand times
 // a second, the most frequent ones logged every 10 s (the time the title's own code takes, by caller)
 struct Sampler {
     std::map<uint64_t, uint32_t> hits;  // thread id << 32 | return address
     std::map<uint32_t, uint32_t> totals;
+    // MC3 (2026-11-30): the same samples by the function they are in (the callee of that return address), and by every
+    // function on the call chain (inclusive): a small function called from many places shows as one line, not spread
+    // over its call sites ("pfunc:" and "pincl:" in the log, every 10 s, for the threads that ran guest code)
+    std::map<uint64_t, uint32_t> fhits, ihits;
     std::vector<kernel::ThreadRef> threads;
     int64_t next_list, next_log;
     Sampler() : next_list(0), next_log(0), hprof_read(0) {}
@@ -125,6 +148,26 @@ struct Sampler {
             }
             hits[uint64_t(threads[i]->id) << 32 | ra]++;
             totals[threads[i]->id]++;
+            if (ra) {
+                const uint64_t tid = uint64_t(threads[i]->id) << 32;
+                fhits[tid | CalleeOf(ra)]++;
+                // the chain: return addresses up the stack, each function counted once a sample
+                uint32_t seen[32], n = 0;
+                for (uint32_t k = 0; k < 512 && n < 32; k++) {
+                    const uint32_t a = esp + k * 4;
+                    if (!(a & 0xFFF) && !mem::IsCommitted(a)) break;
+                    if (k == 0 && !mem::IsCommitted(a)) break;
+                    const uint32_t v = kernel::R32(a);
+                    if (!IsReturnAddress(v)) continue;
+                    const uint32_t f = CalleeOf(v);
+                    if (!f) continue;
+                    bool dup = false;
+                    for (uint32_t j = 0; j < n && !dup; j++) dup = seen[j] == f;
+                    if (dup) continue;
+                    seen[n++] = f;
+                    ihits[tid | f]++;
+                }
+            }
         }
         if (now < next_log) return;
         if (next_log) {
@@ -141,6 +184,23 @@ struct Sampler {
                     line += b;
                 }
                 LOGI("prof: thread %X, %u samples:%s", t->first, t->second, line.c_str());
+                // MC3 (2026-11-30): by function, alone and with what it calls (per mille of the thread's samples)
+                for (int pass = 0; pass < 2; pass++) {
+                    std::map<uint64_t, uint32_t>& m = pass ? ihits : fhits;
+                    std::vector<std::pair<uint32_t, uint32_t> > ft;
+                    for (std::map<uint64_t, uint32_t>::iterator h = m.lower_bound(uint64_t(t->first) << 32);
+                         h != m.end() && uint32_t(h->first >> 32) == t->first; ++h)
+                        ft.push_back(std::make_pair(h->second, uint32_t(h->first)));
+                    std::sort(ft.rbegin(), ft.rend());
+                    std::string fl;
+                    for (size_t k = 0; k < ft.size() && k < 60; k++) {
+                        if (ft[k].first * 1000 < t->second * 2) break;  // under 0.2%
+                        char b[32];
+                        _snprintf(b, sizeof(b), " %08X:%u", ft[k].second, ft[k].first * 1000 / t->second);
+                        fl += b;
+                    }
+                    if (!fl.empty()) LOGI("%s: thread %X, %u samples (per mille):%s", pass ? "pincl" : "pfunc", t->first, t->second, fl.c_str());
+                }
             }
             // MC3: per thread, esp, last indirect call and the first code addresses on its stack (a call chain guess)
             for (size_t i = 0; i < threads.size(); i++) {
@@ -189,6 +249,8 @@ struct Sampler {
         }
         hits.clear();
         totals.clear();
+        fhits.clear();
+        ihits.clear();
         next_log = now + 10000000000ll;
     }
 };
@@ -218,6 +280,8 @@ void __cdecl main() {
     MEMORYSTATUS ms;
     GlobalMemoryStatus(&ms);
     LOGI("memory: %u MB free of %u MB", unsigned(ms.dwAvailPhys >> 20), unsigned(ms.dwTotalPhys >> 20));
+    // MC3 (2026-11-30): the rounding without the C runtime against the old one, with game:\crtcheck.txt (game/mc3_crt.cpp)
+    Mc3RoundSelfTest();
 
     if (!kernel::Boot("game:\\default.xbe", "game:", "game:\\hdd")) {
         LOGE("boot failed, see the lines above");

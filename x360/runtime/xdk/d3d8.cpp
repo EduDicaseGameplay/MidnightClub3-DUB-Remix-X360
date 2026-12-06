@@ -113,11 +113,67 @@ uint32_t g_vsc_load = 0, g_vsc_word = 0;  // JSRF: carga de constantes pelo push
 uint32_t Dev(uint32_t off) { return R32(kDevice + off); }
 void SetDev(uint32_t off, uint32_t v) { W32(kDevice + off, v); }
 
+// MC3 (2026-11-29): a faster draw path on the title's thread, with the same results. On unless game:\otim_off.txt;
+// with game:\ab_test.txt it goes off and on every 10 s and the log's "ab:" lines give each window's frames, so one
+// console run compares both. Its parts:
+//   - AddRef and the common Release done here, word for word as the library's D3D_InternalAddRef (0x414590) and
+//     D3D_InternalRelease (0x414730) do them, instead of a guest call each (SetTexture alone makes ~2,000 a race
+//     frame; a guest call saves and puts back the registers and pushes through the guest stack). The release of the
+//     last internal reference still runs the library's, which frees the resource (0x4144B0).
+//   - SetPixelShader's 51 dirty marks made as one
+//   - EndPush's inline vertices copied as one run
+// game:\refcheck.txt runs the library's functions as before and compares them with what the host ones would write.
+// (Console A/B of 2026-11-30: a dcbt prefetch of what each draw records cost 0.6 us a draw and saved 0.34: taken out.)
+bool g_opt = true;
+}  // namespace
+}  // namespace d3d
+// MC3 (2026-11-30): the same switch for the host versions of the game's own routines (game/mc3_crt.cpp)
+bool g_perf_opt = true;
+namespace d3d {
+namespace {
+void SetOpt(bool on) {
+    g_opt = on;
+    g_perf_opt = on;
+}
+bool RefCheck() {
+    static const bool on = GetFileAttributesA("game:\\refcheck.txt") != DWORD(-1);
+    return on;
+}
+uint32_t g_ref_checked = 0, g_ref_differ = 0;
+void RefCheckReport() {
+    if ((g_ref_checked & 4095) == 0)
+        LOGI("d3d: refcheck: %u AddRef/Release compared with the library's, %u differ", g_ref_checked, g_ref_differ);
+}
+
 // The device's own references: a count in bits 19 to 22 of the resource's first dword. A surface's first one
 // also holds its parent. The library's functions do it when the image has them, inlined ones are done here.
 void AddRef(X86Context& ctx, uint32_t res) {
     if (!res) return;
 #if HAS_D3D_InternalAddRef
+    if (g_opt && !RefCheck()) {
+        // 0x414590: test [res], 0x780000 / and 0x70000, cmp 0x50000 / [res+0x14] / add [parent], 0x80000 / add [res], 0x80000
+        uint32_t common = R32(res);
+        if (!(common & 0x780000) && (common & 0x70000) == 0x50000)
+            if (uint32_t parent = R32(res + 0x14)) W32(parent, R32(parent) + 0x80000);
+        W32(res, R32(res) + 0x80000);
+        return;
+    }
+    if (RefCheck()) {
+        const uint32_t c0 = R32(res);
+        const uint32_t parent = !(c0 & 0x780000) && (c0 & 0x70000) == 0x50000 ? R32(res + 0x14) : 0;
+        const uint32_t p0 = parent ? R32(parent) : 0;
+        GUEST_CALL(D3D_InternalAddRef, ctx, res);
+        // what the host code would have left: the parent first, then the resource read again
+        const uint32_t want_p = p0 + 0x80000, want_r = (parent == res ? want_p : c0) + 0x80000;
+        g_ref_checked++;
+        if (R32(res) != want_r || (parent && parent != res && R32(parent) != want_p)) {
+            g_ref_differ++;
+            LOG_FIRST(16, "d3d: refcheck: AddRef %08X: library %08X (parent %08X %08X), host %08X (%08X)", res, R32(res),
+                      parent, parent ? R32(parent) : 0, want_r, want_p);
+        }
+        RefCheckReport();
+        return;
+    }
     GUEST_CALL(D3D_InternalAddRef, ctx, res);
 #else
     (void)ctx;
@@ -130,6 +186,25 @@ void AddRef(X86Context& ctx, uint32_t res) {
 void Release(X86Context& ctx, uint32_t res) {
     if (!res) return;
 #if HAS_D3D_InternalRelease
+    // 0x414730: an internal count other than 1 is only taken down by one (add eax, 0xFFF80000 / mov [esi], eax)
+    const uint32_t common = R32(res);
+    if ((common & 0x780000) != 0x80000) {
+        if (g_opt && !RefCheck()) {
+            W32(res, common - 0x80000);
+            return;
+        }
+        if (RefCheck()) {
+            GUEST_CALL(D3D_InternalRelease, ctx, res);
+            g_ref_checked++;
+            if (R32(res) != common - 0x80000) {
+                g_ref_differ++;
+                LOG_FIRST(16, "d3d: refcheck: Release %08X from %08X: library %08X, host %08X", res, common, R32(res),
+                          common - 0x80000);
+            }
+            RefCheckReport();
+            return;
+        }
+    }
     GUEST_CALL(D3D_InternalRelease, ctx, res);
 #else
     (void)ctx;
@@ -829,8 +904,54 @@ std::atomic<uint32_t> g_presents(0);
 }  // namespace
 uint32_t PresentCount() { return g_presents.load(); }  // MC3: for the log's pulse (core/crash.cpp)
 
+// MC3 (2026-11-29): game:\ab_test.txt: the draw path optimizations (g_opt) off and on every 10 s, each window's frames
+// in the log ("ab:"), compared later at the same load (draws a frame); game:\otim_off.txt keeps them off
+static void AbTick() {
+    static int mode = -1;  // not read yet, 0 fixed, 1 switching
+    static int64_t start = 0;
+    static uint32_t frames = 0, draws0 = 0;
+    static kernel::GuestLockTotals lock0;  // MC3 (2026-12-06): the guest lock at the window's start
+    const int64_t now = host::NowNs();
+    if (mode < 0) {
+        mode = GetFileAttributesA("game:\\ab_test.txt") != DWORD(-1) ? 1 : 0;
+        if (GetFileAttributesA("game:\\otim_off.txt") != DWORD(-1)) SetOpt(false);
+        LOGI("ab: draw path optimizations %s%s", g_opt ? "on" : "off",
+             mode ? ", switched every 10 s (game:\\ab_test.txt)" : "");
+        start = now;
+        draws0 = gpu::g_draws_asked;
+        kernel::GuestLockStats(lock0);
+        return;
+    }
+    if (!mode) return;
+    frames++;
+    if (now - start < 10000000000ll) return;
+    const double secs = double(now - start) / 1e9;
+    const uint32_t draws = gpu::g_draws_asked - draws0;
+    // the title's wait for the guest lock in the window (the spin is one of the switched optimizations); its counts are
+    // per thread, so only when the title's thread is the one presenting (a loading screen's thread presents too)
+    kernel::GuestLockTotals lk;
+    kernel::GuestLockStats(lk);
+    if (lk.spinner && lock0.spinner) {
+        const uint32_t hand = lk.handovers - lock0.handovers;
+        LOGI("ab: %s for %.1f s: %u frames, %.2f fps, %.1f ms a frame, %u draws a frame; the title waited %.2f ms a frame "
+             "for the guest lock (%u waits, %u spun), %u hand overs, %.0f us each",
+             g_opt ? "ON" : "OFF", secs, frames, frames / secs, secs * 1000.0 / (frames ? frames : 1),
+             frames ? draws / frames : 0, double(lk.wait_ns - lock0.wait_ns) / 1e6 / (frames ? frames : 1),
+             lk.waits - lock0.waits, lk.spun - lock0.spun, hand, hand ? double(lk.handover_ns - lock0.handover_ns) / 1e3 / hand : 0.0);
+    } else {
+        LOGI("ab: %s for %.1f s: %u frames, %.2f fps, %.1f ms a frame, %u draws a frame", g_opt ? "ON" : "OFF", secs, frames,
+             frames / secs, secs * 1000.0 / (frames ? frames : 1), frames ? draws / frames : 0);
+    }
+    if (lk.spinner) lock0 = lk;
+    SetOpt(!g_opt);
+    start = now;
+    frames = 0;
+    draws0 = gpu::g_draws_asked;
+}
+
 HLE_STDCALL(D3DDevice_Swap, 1) {
     g_last_swap_time = host::NowNs();
+    AbTick();
     uint32_t n;
     {
         D3dLock lock;
@@ -1431,7 +1552,40 @@ HLE_STDCALL(D3DDevice_SetPixelShader, 1) {
     }
     // the definition loads the combiner state like the XDK pushes it
     const uint32_t* d = g_state.ps->def;
-#define put(method, v) (g_state.simple[(method) >> 2] = (v), MARK(g_state.simple[(method) >> 2]))
+    // MC3 (2026-11-29): the pieces the 51 writes below mark, worked out once and marked together (g_opt). One mark
+    // each read and wrote back the same dirty word again and again, a load-hit-store stall on the Xenon every time
+    static uint32_t s_mask[gpu::State::kDirtyWords];
+    static bool s_mask_made = false;
+    const bool batch = g_opt;
+    if (batch && !s_mask_made) {
+        gpu::State& z = g_state;
+        uint32_t saved[gpu::State::kDirtyWords];
+        std::memcpy(saved, z.dirty, sizeof(saved));
+        std::memset(z.dirty, 0, sizeof(z.dirty));
+#define mark_only(method) z.Mark(&z.simple[(method) >> 2], sizeof(uint32_t))
+        for (int i = 0; i < 8; i++) {
+            mark_only(gpu::kMPsAlphaInputs + i * 4);
+            mark_only(gpu::kMPsConstant0 + i * 4);
+            mark_only(gpu::kMPsConstant1 + i * 4);
+            mark_only(gpu::kMPsAlphaOutputs + i * 4);
+            mark_only(gpu::kMPsRgbInputs + i * 4);
+            mark_only(gpu::kMPsRgbOutputs + i * 4);
+        }
+        mark_only(gpu::kMPsFinalAbcd);
+        mark_only(gpu::kMPsFinalEfgh);
+        mark_only(gpu::kMPsCompareMode);
+        mark_only(gpu::kMPsFinalConstant0);
+        mark_only(gpu::kMPsFinalConstant1);
+        mark_only(gpu::kMPsCombinerCount);
+        mark_only(gpu::kMPsDotMapping);
+        mark_only(gpu::kMPsInputTexture);
+#undef mark_only
+        std::memcpy(s_mask, z.dirty, sizeof(s_mask));
+        std::memcpy(z.dirty, saved, sizeof(saved));
+        s_mask_made = true;
+    }
+#define put(method, v) (batch ? (void)(g_state.simple[(method) >> 2] = (v)) \
+                              : (void)(g_state.simple[(method) >> 2] = (v), MARK(g_state.simple[(method) >> 2])))
     for (int i = 0; i < 8; i++) {
         put(gpu::kMPsAlphaInputs + i * 4, d[0 + i]);
         put(gpu::kMPsConstant0 + i * 4, d[10 + i]);
@@ -1448,6 +1602,9 @@ HLE_STDCALL(D3DDevice_SetPixelShader, 1) {
     put(gpu::kMPsCombinerCount, d[53]);
     put(gpu::kMPsDotMapping, d[55]);
     put(gpu::kMPsInputTexture, d[56]);
+    if (batch)
+        for (uint32_t w = 0; w < gpu::State::kDirtyWords; w++)
+            if (s_mask[w]) g_state.dirty[w] |= s_mask[w];
     SetComplex(gpu::kRsPsTextureModes, d[54]);
 #undef put
     return 0;
@@ -1615,6 +1772,19 @@ HLE_STDCALL(D3DDevice_DrawIndexedVertices, 3) {
         uint32_t presents = unsigned(g_presents.load());
         hle::ProfReport(presents - last_presents);
         ReportTargetDraws(presents - last_presents);
+        {
+            // MC3 (2026-12-06): what the title's thread lost waiting for its turn (kernel/guestlock.cpp)
+            static kernel::GuestLockTotals l0;
+            kernel::GuestLockTotals l;
+            kernel::GuestLockStats(l);
+            const uint32_t fr = presents - last_presents ? presents - last_presents : 1, hand = l.handovers - l0.handovers;
+            if (l.spinner && l0.spinner)  // the counts are the calling thread's: the title's only
+                LOGI("guestlock: per frame the title waited %.2f ms for its turn (%u waits, %u ended spinning); %u hand "
+                     "overs, %.0f us from the signal to the next holder",
+                     double(l.wait_ns - l0.wait_ns) / 1e6 / fr, l.waits - l0.waits, l.spun - l0.spun, hand,
+                     hand ? double(l.handover_ns - l0.handover_ns) / 1e3 / hand : 0.0);
+            if (l.spinner) l0 = l;
+        }
         last_presents = presents;
         since = c5;
     }
@@ -1976,6 +2146,11 @@ HLE_STDCALL(D3DDevice_EndPush, 1) {
     LOG_FIRST(6, "d3d: EndPush %08X..%08X from %08X, first command %08X", g_push_begin, a[0], R32(ctx.esp),
               g_push_begin ? R32(g_push_begin) : 0);
     uint32_t prim = 0;
+    // MC3 (2026-11-29): with g_opt the inline vertices are kept as the guest's bytes and a run of them (0x1818 with the
+    // method kept, up to 2047 words) is copied at once. One push_back a word stalled on the vector's end it had just
+    // written (a load-hit-store, ~40 cycles a word on the Xenon), and each word was reversed here and back again on
+    // its way to the DrawUp ring. The ring gets the same bytes: W32(ring, R32(p)) is a copy.
+    const bool raw = g_opt;
     for (uint32_t p = g_push_begin, end = a[0]; g_push_begin && p + 4 <= end;) {
         // count in bits 18 to 28, bit 30 keeps the method for every value
         uint32_t head = R32(p), method = head & 0x1FFC, n = (head >> 18) & 0x7FF;
@@ -1984,9 +2159,20 @@ HLE_STDCALL(D3DDevice_EndPush, 1) {
             LOG_FIRST(8, "d3d: EndPush stops at command %08X, %u bytes before the end", head, end - p);
             break;
         }
+        // the loop below does nothing else with these words: 0x1818 is no visibility, constant or program method
+        if (raw && (head & 0x40000000) && method == kInlineArray) {
+            if (prim && n) {
+                const size_t at = vertices.size();
+                vertices.resize(at + n);
+                std::memcpy(&vertices[at], HostPtr(p), size_t(n) * 4);
+            }
+            p += n * 4;
+            continue;
+        }
         for (uint32_t i = 0; i < n; i++, p += 4) {
             uint32_t m = head & 0x40000000 ? method : method + i * 4, v = R32(p);
-            ApplyVisibilityMethod(m, v);
+            // MC3 (2026-12-01): it only acts on 0x17C8..0x17D0 (as Walk checks): one compare a word instead of a call
+            if (m - gpu::kMClearReport <= gpu::kMGetReport - gpu::kMClearReport) ApplyVisibilityMethod(m, v);
             // MC3 (2026-11-11), as the MC3 PC port's RunCommands (MIT, TGP482): vertex constants pushed between
             // BeginPush and EndPush. The ped skinning program scales its bone indices by c9.w, which the title
             // sets here; read as simple states, c9 stayed 0, every vertex took bone 0 and every character stood
@@ -2013,7 +2199,7 @@ HLE_STDCALL(D3DDevice_EndPush, 1) {
                 continue;
             }
             if (m == kInlineArray) {
-                if (prim) vertices.push_back(v);
+                if (prim) vertices.push_back(raw ? *static_cast<const uint32_t*>(HostPtr(p)) : v);
             } else if (m != kBeginEnd) {
                 if (m >> 2 < g_state.simple.size() && g_state.simple[m >> 2] != v) {  // MC3: a same value is not marked
                     g_state.simple[m >> 2] = v;
@@ -2024,7 +2210,7 @@ HLE_STDCALL(D3DDevice_EndPush, 1) {
                 vertices.clear();
             } else if (prim) {
                 uint32_t stride = VertexBytes(), bytes = uint32_t(vertices.size()) * 4;
-                if (stride && bytes % stride == 0) DrawUp(prim, bytes / stride, vertices.data(), stride, true);
+                if (stride && bytes % stride == 0) DrawUp(prim, bytes / stride, vertices.data(), stride, !raw);
                 else LOG_FIRST(8, "d3d: EndPush primitive %u dropped, %u bytes of vertices of %u", prim, bytes, stride);
                 prim = 0;
             }

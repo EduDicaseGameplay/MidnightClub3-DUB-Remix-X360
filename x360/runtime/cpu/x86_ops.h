@@ -44,9 +44,9 @@ extern "C" void x86_watch_hit(X86Context& ctx, uint32_t func);
 // instead, which it cannot fold.
 extern "C" void _ReadWriteBarrier(void);
 #pragma intrinsic(_ReadWriteBarrier)
-inline uint16_t X86_LOAD16(const uint8_t* p) { return _byteswap_ushort(*(const volatile uint16_t*)p); }
-inline uint32_t X86_LOAD32(const uint8_t* p) { return _byteswap_ulong(*(const volatile uint32_t*)p); }
-inline uint64_t X86_LOAD64(const uint8_t* p) { return _byteswap_uint64(*(const volatile uint64_t*)p); }
+__forceinline uint16_t X86_LOAD16(const uint8_t* p) { return _byteswap_ushort(*(const volatile uint16_t*)p); }
+__forceinline uint32_t X86_LOAD32(const uint8_t* p) { return _byteswap_ulong(*(const volatile uint32_t*)p); }
+__forceinline uint64_t X86_LOAD64(const uint8_t* p) { return _byteswap_uint64(*(const volatile uint64_t*)p); }
 
 // little endian guest values as lvalues
 // JSRF: base e indice separados. O compilador junta os dois em lwbrx/stwbrx rD,rIdx,rBase; com o ponteiro pronto, gerava um add a
@@ -63,82 +63,82 @@ inline uint64_t X86_LOAD64(const uint8_t* p) { return _byteswap_uint64(*(const v
 #endif
 #if X86_PLAIN_MEM
 namespace x86mem_plain {
-inline uint32_t X86_LD32(const uint8_t* b, uint32_t o) { return _byteswap_ulong(*(const uint32_t*)(b + o)); }
-inline uint16_t X86_LD16(const uint8_t* b, uint32_t o) { return _byteswap_ushort(*(const uint16_t*)(b + o)); }
+__forceinline uint32_t X86_LD32(const uint8_t* b, uint32_t o) { return _byteswap_ulong(*(const uint32_t*)(b + o)); }
+__forceinline uint16_t X86_LD16(const uint8_t* b, uint32_t o) { return _byteswap_ushort(*(const uint16_t*)(b + o)); }
 // MC3 (2026-11-12, console test 19): 64 bit values keep the volatile load and the byte reversed store. A plain
 // 64 bit load split into two lwbrx, and the compiler gave the second one address 0 (lwbrx rN,r0,r0), 24 times in
 // the Bink MMX code: the title went down opening video\Tutorial\Tnavsys.bik
-inline uint64_t X86_LD64(const uint8_t* b, uint32_t o) { return _byteswap_uint64(*(const volatile uint64_t*)(b + o)); }
-inline void X86_ST16(uint8_t* b, uint32_t o, uint16_t v) { *(uint16_t*)(b + o) = _byteswap_ushort(v); }
-inline void X86_ST32(uint8_t* b, uint32_t o, uint32_t v) { *(uint32_t*)(b + o) = _byteswap_ulong(v); }
-inline void X86_ST64(uint8_t* b, uint32_t o, uint64_t v) { __storedoublewordbytereverse(v, o, b); }
+__forceinline uint64_t X86_LD64(const uint8_t* b, uint32_t o) { return _byteswap_uint64(*(const volatile uint64_t*)(b + o)); }
+__forceinline void X86_ST16(uint8_t* b, uint32_t o, uint16_t v) { *(uint16_t*)(b + o) = _byteswap_ushort(v); }
+__forceinline void X86_ST32(uint8_t* b, uint32_t o, uint32_t v) { *(uint32_t*)(b + o) = _byteswap_ulong(v); }
+__forceinline void X86_ST64(uint8_t* b, uint32_t o, uint64_t v) { __storedoublewordbytereverse(v, o, b); }
 #else
 namespace x86mem_volatile {
-inline uint32_t X86_LD32(const uint8_t* b, uint32_t o) { return _byteswap_ulong(*(const volatile uint32_t*)(b + o)); }
-inline uint16_t X86_LD16(const uint8_t* b, uint32_t o) { return _byteswap_ushort(*(const volatile uint16_t*)(b + o)); }
-inline uint64_t X86_LD64(const uint8_t* b, uint32_t o) { return _byteswap_uint64(*(const volatile uint64_t*)(b + o)); }
-inline void X86_ST16(uint8_t* b, uint32_t o, uint16_t v) { __storeshortbytereverse(v, o, b); }
-inline void X86_ST32(uint8_t* b, uint32_t o, uint32_t v) { __storewordbytereverse(v, o, b); }
-inline void X86_ST64(uint8_t* b, uint32_t o, uint64_t v) { __storedoublewordbytereverse(v, o, b); }
+__forceinline uint32_t X86_LD32(const uint8_t* b, uint32_t o) { return _byteswap_ulong(*(const volatile uint32_t*)(b + o)); }
+__forceinline uint16_t X86_LD16(const uint8_t* b, uint32_t o) { return _byteswap_ushort(*(const volatile uint16_t*)(b + o)); }
+__forceinline uint64_t X86_LD64(const uint8_t* b, uint32_t o) { return _byteswap_uint64(*(const volatile uint64_t*)(b + o)); }
+__forceinline void X86_ST16(uint8_t* b, uint32_t o, uint16_t v) { __storeshortbytereverse(v, o, b); }
+__forceinline void X86_ST32(uint8_t* b, uint32_t o, uint32_t v) { __storewordbytereverse(v, o, b); }
+__forceinline void X86_ST64(uint8_t* b, uint32_t o, uint64_t v) { __storedoublewordbytereverse(v, o, b); }
 #endif
 struct X86Le16 {
     uint8_t* p;
     uint32_t o;
-    operator uint16_t() const { return X86_LD16(p, o); }
-    X86Le16& operator=(uint16_t v) { X86_ST16(p, o, v); return *this; }
-    X86Le16& operator=(const X86Le16& x) { return *this = (uint16_t)x; }
+    __forceinline operator uint16_t() const { return X86_LD16(p, o); }
+    __forceinline X86Le16& operator=(uint16_t v) { X86_ST16(p, o, v); return *this; }
+    __forceinline X86Le16& operator=(const X86Le16& x) { return *this = (uint16_t)x; }
 };
 struct X86Le32 {
     uint8_t* p;
     uint32_t o;
-    operator uint32_t() const { return X86_LD32(p, o); }
-    X86Le32& operator=(uint32_t v) { X86_ST32(p, o, v); return *this; }
-    X86Le32& operator=(const X86Le32& x) { return *this = (uint32_t)x; }
+    __forceinline operator uint32_t() const { return X86_LD32(p, o); }
+    __forceinline X86Le32& operator=(uint32_t v) { X86_ST32(p, o, v); return *this; }
+    __forceinline X86Le32& operator=(const X86Le32& x) { return *this = (uint32_t)x; }
 };
 struct X86Le64 {
     uint8_t* p;
     uint32_t o;
-    operator uint64_t() const { return X86_LD64(p, o); }
-    X86Le64& operator=(uint64_t v) { X86_ST64(p, o, v); return *this; }
-    X86Le64& operator=(const X86Le64& x) { return *this = (uint64_t)x; }
+    __forceinline operator uint64_t() const { return X86_LD64(p, o); }
+    __forceinline X86Le64& operator=(uint64_t v) { X86_ST64(p, o, v); return *this; }
+    __forceinline X86Le64& operator=(const X86Le64& x) { return *this = (uint64_t)x; }
 };
 struct X86LeF32 {
     uint8_t* p;
     uint32_t o;
-    operator float() const {
+    __forceinline operator float() const {
         union { uint32_t u; float f; } c;
         c.u = X86_LD32(p, o);
         return c.f;
     }
-    X86LeF32& operator=(float v) {
+    __forceinline X86LeF32& operator=(float v) {
         union { uint32_t u; float f; } c;
         c.f = v;
         X86_ST32(p, o, c.u);
         return *this;
     }
-    X86LeF32& operator=(const X86LeF32& x) { return *this = (float)x; }
+    __forceinline X86LeF32& operator=(const X86LeF32& x) { return *this = (float)x; }
 };
 struct X86LeF64 {
     uint8_t* p;
     uint32_t o;
-    operator double() const {
+    __forceinline operator double() const {
         union { uint64_t u; double f; } c;
         c.u = X86_LD64(p, o);
         return c.f;
     }
-    X86LeF64& operator=(double v) {
+    __forceinline X86LeF64& operator=(double v) {
         union { uint64_t u; double f; } c;
         c.f = v;
         X86_ST64(p, o, c.u);
         return *this;
     }
-    X86LeF64& operator=(const X86LeF64& x) { return *this = (double)x; }
+    __forceinline X86LeF64& operator=(const X86LeF64& x) { return *this = (double)x; }
 };
-inline X86Le16 x86_le16(uint8_t* p, uint32_t o = 0) { X86Le16 r = {p, o}; return r; }
-inline X86Le32 x86_le32(uint8_t* p, uint32_t o = 0) { X86Le32 r = {p, o}; return r; }
-inline X86Le64 x86_le64(uint8_t* p, uint32_t o = 0) { X86Le64 r = {p, o}; return r; }
-inline X86LeF32 x86_lef32(uint8_t* p, uint32_t o = 0) { X86LeF32 r = {p, o}; return r; }
-inline X86LeF64 x86_lef64(uint8_t* p, uint32_t o = 0) { X86LeF64 r = {p, o}; return r; }
+__forceinline X86Le16 x86_le16(uint8_t* p, uint32_t o = 0) { X86Le16 r = {p, o}; return r; }
+__forceinline X86Le32 x86_le32(uint8_t* p, uint32_t o = 0) { X86Le32 r = {p, o}; return r; }
+__forceinline X86Le64 x86_le64(uint8_t* p, uint32_t o = 0) { X86Le64 r = {p, o}; return r; }
+__forceinline X86LeF32 x86_lef32(uint8_t* p, uint32_t o = 0) { X86LeF32 r = {p, o}; return r; }
+__forceinline X86LeF64 x86_lef64(uint8_t* p, uint32_t o = 0) { X86LeF64 r = {p, o}; return r; }
 }  // namespace x86mem_plain / x86mem_volatile
 #if X86_PLAIN_MEM
 using namespace x86mem_plain;
@@ -205,15 +205,42 @@ void x86_cpuid(X86Context& ctx);
 // C99 math the VS2010 runtime lacks, under the names the generated code uses
 inline bool x86_isnan(double v) { return _isnan(v) != 0; }
 inline bool x86_signbit(double v) { return _copysign(1.0, v) < 0; }
-inline double x86_trunc(double v) { return v < 0 ? ceil(v) : floor(v); }
 inline float x86_truncf(float v) { return v < 0 ? ceilf(v) : floorf(v); }
-// round half to even, the FPU's default mode
-inline double x86_rint(double v) {
+// The rounding of every fistp, frndint and cvtss2si (x87_round, sse_cvt). Up to 2026-11-30 these called the C runtime
+// (_isnan, _finite, floor, fmod; floor and ceil also change the FPSCR's rounding) on every conversion; the forms below
+// keep them as references (game/mc3_crt.cpp compares the two with game:\crtcheck.txt).
+inline double x86_trunc_ref(double v) { return v < 0 ? ceil(v) : floor(v); }
+inline double x86_rint_ref(double v) {  // round half to even, the FPU's default mode
     if (x86_isnan(v) || !_finite(v)) return v;
     double f = floor(v), d = v - f;
     if (d > 0.5) return f + 1;
     if (d < 0.5) return f;
     return fmod(f, 2.0) == 0 ? f : f + 1;
+}
+// MC3 (2026-11-30): the same results with no call. fctid rounds to the nearest, ties to even (the FPSCR's default: the
+// runtime never changes it), fctidz toward zero, and fcfid takes the integer back to a double, all in float registers.
+// __fsel returns v where the references return it: NaN (a NaN condition takes the third operand), the infinities,
+// |v| >= 2^52 (already whole) and both zeros with their sign. ceil and trunc give +0.0 for v in (-1, 0), as the XDK's
+// ceil does (not the C standard's -0.0: the first self test, 2026-12-01, found that sign in 500,102 of 16 million
+// results); floor gives +0.0 for v in [0, 1).
+__forceinline double x86_rint(double v) {
+    const double a = fabs(v), r = __fcfid(__fctid(v));
+    return __fsel(4503599627370496.0 - a, __fsel(-a, v, r), v);
+}
+__forceinline double x86_floor(double v) {
+    const double a = fabs(v), r = __fcfid(__fctid(v));
+    const double f = r - __fsel(v - r, 0.0, 1.0);  // one less where the nearest integer is above v
+    return __fsel(4503599627370496.0 - a, __fsel(-a, v, f), v);
+}
+__forceinline double x86_ceil(double v) {
+    const double a = fabs(v), r = __fcfid(__fctid(v));
+    // one more where the nearest integer is below v; -1 + 1 and 0 + 0 are +0.0 for v in (-1, 0)
+    const double c = r + __fsel(r - v, 0.0, 1.0);
+    return __fsel(4503599627370496.0 - a, __fsel(-a, v, c), v);
+}
+__forceinline double x86_trunc(double v) {
+    const double a = fabs(v), r = __fcfid(__fctidz(v));  // fcfid(0) is +0.0 for v in (-1, 0)
+    return __fsel(4503599627370496.0 - a, __fsel(-a, v, r), v);
 }
 namespace std {
 inline double trunc(double v) { return x86_trunc(v); }
@@ -226,16 +253,16 @@ inline double remainder(double a, double b) { return a - x86_rint(a / b) * b; }
 #define X86_INF (std::numeric_limits<double>::infinity())
 #define X86_NAN (std::numeric_limits<double>::quiet_NaN())
 
-inline void x87_push(X86Context& ctx, double v) {
+__forceinline void x87_push(X86Context& ctx, double v) {
     ctx.top = (ctx.top - 1) & 7;
     ctx.st[ctx.top] = v;
 }
-inline void x87_pop(X86Context& ctx) { ctx.top = (ctx.top + 1) & 7; }
+__forceinline void x87_pop(X86Context& ctx) { ctx.top = (ctx.top + 1) & 7; }
 
 // JSRF: sem ler ctx.fcw e arredondar a cada operacao de ponto flutuante. Os valores voltam a float ao serem gravados.
-inline double x87_prec(X86Context&, double v) { return v; }
+__forceinline double x87_prec(X86Context&, double v) { return v; }
 
-inline void x87_compare(X86Context& ctx, double a, double b) {
+__forceinline void x87_compare(X86Context& ctx, double a, double b) {
     uint16_t c;
     if (a > b) c = 0;
     else if (a < b) c = 0x0100;
@@ -244,28 +271,28 @@ inline void x87_compare(X86Context& ctx, double a, double b) {
     ctx.fsw = uint16_t((ctx.fsw & ~0x4500) | c);
 }
 
-inline uint16_t x87_status(X86Context& ctx) { return uint16_t((ctx.fsw & ~0x3800) | ((ctx.top & 7) << 11)); }
+__forceinline uint16_t x87_status(X86Context& ctx) { return uint16_t((ctx.fsw & ~0x3800) | ((ctx.top & 7) << 11)); }
 
-inline double x87_round(X86Context& ctx, double v) {
+__forceinline double x87_round(X86Context& ctx, double v) {
     switch ((ctx.fcw >> 10) & 3) {
         case 0: return x86_rint(v);
-        case 1: return floor(v);
-        case 2: return ceil(v);
+        case 1: return x86_floor(v);
+        case 2: return x86_ceil(v);
         default: return x86_trunc(v);
     }
 }
 
-inline int32_t x87_to_i32(X86Context& ctx, double v) {
+__forceinline int32_t x87_to_i32(X86Context& ctx, double v) {
     double r = x87_round(ctx, v);
     if (!(r >= -2147483648.0 && r <= 2147483647.0)) return INT32_MIN;
     return int32_t(r);
 }
-inline int16_t x87_to_i16(X86Context& ctx, double v) {
+__forceinline int16_t x87_to_i16(X86Context& ctx, double v) {
     double r = x87_round(ctx, v);
     if (!(r >= -32768.0 && r <= 32767.0)) return INT16_MIN;
     return int16_t(r);
 }
-inline int64_t x87_to_i64(X86Context& ctx, double v) {
+__forceinline int64_t x87_to_i64(X86Context& ctx, double v) {
     double r = x87_round(ctx, v);
     if (!(r >= -9223372036854775808.0 && r < 9223372036854775808.0)) return INT64_MIN;
     return int64_t(r);
@@ -318,10 +345,10 @@ inline uint32_t x87_examine(X86Context& ctx) {
     return 0;
 }
 
-inline float sse_min(float a, float b) { return a < b ? a : b; }
-inline float sse_max(float a, float b) { return a > b ? a : b; }
+__forceinline float sse_min(float a, float b) { return a < b ? a : b; }
+__forceinline float sse_max(float a, float b) { return a > b ? a : b; }
 
-inline uint32_t sse_cmp(float a, float b, int pred) {
+__forceinline uint32_t sse_cmp(float a, float b, int pred) {
     bool r;
     switch (pred & 7) {
         case 0: r = a == b; break;
@@ -336,12 +363,12 @@ inline uint32_t sse_cmp(float a, float b, int pred) {
     return r ? 0xFFFFFFFFu : 0u;
 }
 
-inline int32_t sse_cvt(float v) {
+__forceinline int32_t sse_cvt(float v) {
     double r = x86_rint(v);
     if (!(r >= -2147483648.0 && r < 2147483648.0)) return INT32_MIN;
     return int32_t(r);
 }
-inline int32_t sse_cvtt(float v) {
+__forceinline int32_t sse_cvtt(float v) {
     if (!(v >= -2147483648.0f && v < 2147483648.0f)) return INT32_MIN;
     return int32_t(v);
 }
@@ -378,35 +405,35 @@ inline uint64_t mmx_map2(uint64_t a, uint64_t b, F f) {
 }
 
 // 128 bit SSE values: four little endian lanes
-inline X86Xmm x86_ldxmm(uint8_t* base, uint32_t ea) {
+__forceinline X86Xmm x86_ldxmm(uint8_t* base, uint32_t ea) {
     X86Xmm v;
     for (int i = 0; i < 4; i++) v.u[i] = X86_MEM32(ea + i * 4);
     return v;
 }
-inline void x86_stxmm(uint8_t* base, uint32_t ea, const X86Xmm& v) {
+__forceinline void x86_stxmm(uint8_t* base, uint32_t ea, const X86Xmm& v) {
     for (int i = 0; i < 4; i++) X86_MEM32(ea + i * 4) = v.u[i];
 }
 // JSRF: xmm em VMX128 (tools/sse_local.py). Lane i = elemento i; x86_xs_swap inverte os bytes de cada palavra.
 static __declspec(align(16)) const uint32_t x86_xs_swap_tab[4] = {0x03020100u, 0x07060504u, 0x0B0A0908u, 0x0F0E0D0Cu};
 static __declspec(align(16)) const uint32_t x86_xs_first_tab[4] = {0xFFFFFFFFu, 0, 0, 0};
 #define x86_xs_swap() __lvx(x86_xs_swap_tab, 0)
-inline __vector4 x86_xs_load(X86Context& ctx, int n) {
+__forceinline __vector4 x86_xs_load(X86Context& ctx, int n) {
     const void* p = &ctx.xmm[n];
     return __vor(__lvlx(p, 0), __lvrx(p, 16));
 }
-inline void x86_xs_save(X86Context& ctx, int n, __vector4 v) {
+__forceinline void x86_xs_save(X86Context& ctx, int n, __vector4 v) {
     void* p = &ctx.xmm[n];
     __stvlx(v, p, 0);
     __stvrx(v, p, 16);
 }
 // 16 bytes da memoria do jogo, em qualquer alinhamento
-inline __vector4 x86_xs_ldu(uint8_t* base, uint32_t ea) {
+__forceinline __vector4 x86_xs_ldu(uint8_t* base, uint32_t ea) {
     const uint8_t* p = base + (ea & X86_GUEST_MASK);
     __vector4 s = x86_xs_swap();
     __vector4 v = __vor(__lvlx(p, 0), __lvrx(p, 16));
     return __vperm(v, v, s);
 }
-inline void x86_xs_stu(uint8_t* base, uint32_t ea, __vector4 v) {
+__forceinline void x86_xs_stu(uint8_t* base, uint32_t ea, __vector4 v) {
     uint8_t* p = base + (ea & X86_GUEST_MASK);
     __vector4 s = x86_xs_swap();
     v = __vperm(v, v, s);
@@ -414,7 +441,7 @@ inline void x86_xs_stu(uint8_t* base, uint32_t ea, __vector4 v) {
     __stvrx(v, p, 16);
 }
 // movss: elemento 0, os outros zerados
-inline __vector4 x86_xs_lds(uint8_t* base, uint32_t ea) {
+__forceinline __vector4 x86_xs_lds(uint8_t* base, uint32_t ea) {
     if ((ea & 15) <= 12) {  // os 4 bytes no mesmo bloco de 16: uma carga so, sem tocar no bloco seguinte
         const uint8_t* p = base + (ea & X86_GUEST_MASK);
         __vector4 s = x86_xs_swap();
@@ -423,7 +450,7 @@ inline __vector4 x86_xs_lds(uint8_t* base, uint32_t ea) {
     }
     return __vand(x86_xs_ldu(base, ea), __lvx(x86_xs_first_tab, 0));
 }
-inline void x86_xs_sts(uint8_t* base, uint32_t ea, __vector4 v) {
+__forceinline void x86_xs_sts(uint8_t* base, uint32_t ea, __vector4 v) {
     uint8_t* p = base + (ea & X86_GUEST_MASK);
     __vector4 s = x86_xs_swap();
     v = __vperm(v, v, s);
@@ -436,7 +463,7 @@ inline void x86_xs_sts(uint8_t* base, uint32_t ea, __vector4 v) {
     __stvewx(__vspltw(v, 0), p, 0);
 }
 // movlps, movhps: duas palavras
-inline void x86_xs_stq(uint8_t* base, uint32_t ea, __vector4 v, int high) {
+__forceinline void x86_xs_stq(uint8_t* base, uint32_t ea, __vector4 v, int high) {
     uint8_t* p = base + (ea & X86_GUEST_MASK);
     __vector4 s = x86_xs_swap();
     v = __vperm(v, v, s);
@@ -444,7 +471,7 @@ inline void x86_xs_stq(uint8_t* base, uint32_t ea, __vector4 v, int high) {
     __stvewx(high ? __vspltw(v, 3) : __vspltw(v, 1), p + 4, 0);
 }
 // comiss, elemento 0
-inline void x86_xs_comi(__vector4 a, __vector4 b, uint32_t& zf, uint32_t& pf, uint32_t& cf) {
+__forceinline void x86_xs_comi(__vector4 a, __vector4 b, uint32_t& zf, uint32_t& pf, uint32_t& cf) {
     __vector4 x = __vspltw(a, 0), y = __vspltw(b, 0);
     unsigned int ceq, cgt, clt;
     __vcmpeqfpR(x, y, &ceq);
@@ -455,15 +482,15 @@ inline void x86_xs_comi(__vector4 a, __vector4 b, uint32_t& zf, uint32_t& pf, ui
     pf = u;
     cf = u | lt;
 }
-inline uint64_t x86_getq(const X86Xmm& x, int k) { return uint64_t(x.u[2 * k]) | (uint64_t(x.u[2 * k + 1]) << 32); }
-inline void x86_setq(X86Xmm& x, int k, uint64_t v) {
+__forceinline uint64_t x86_getq(const X86Xmm& x, int k) { return uint64_t(x.u[2 * k]) | (uint64_t(x.u[2 * k + 1]) << 32); }
+__forceinline void x86_setq(X86Xmm& x, int k, uint64_t v) {
     x.u[2 * k] = uint32_t(v);
     x.u[2 * k + 1] = uint32_t(v >> 32);
 }
 
-inline uint32_t x86_bswap32(uint32_t v) { return _byteswap_ulong(v); }
-inline uint32_t x86_clz(uint32_t v) { return _CountLeadingZeros(v); }
-inline uint32_t x86_ctz(uint32_t v) { return 31 - _CountLeadingZeros(v & (0 - v)); }
+__forceinline uint32_t x86_bswap32(uint32_t v) { return _byteswap_ulong(v); }
+__forceinline uint32_t x86_clz(uint32_t v) { return _CountLeadingZeros(v); }
+__forceinline uint32_t x86_ctz(uint32_t v) { return 31 - _CountLeadingZeros(v & (0 - v)); }
 
 // locked guest memory operations, on the aligned host word that holds the value
 uint64_t x86_atomic_cas_raw(uint8_t* p, unsigned size, uint64_t expected, uint64_t desired, bool* ok);

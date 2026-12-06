@@ -509,7 +509,7 @@ private:
     void SpeedBlurStrength(const State& s, Assembled& a, const TextureDesc& d0, bool bound0, const float* verts) {
         static float scale = -1;
         if (scale < 0) {
-            scale = 0.6f;  // kBlurDefault
+            scale = 0.3f;  // kBlurDefault (MC3 2026-12-06: 0.3, Eduardo found 0.6 still strong at speed)
             if (FILE* f = fopen("game:\\desfoque.txt", "rb")) {
                 char b[32] = {0};
                 fread(b, 1, sizeof(b) - 1, f);
@@ -518,7 +518,7 @@ private:
                 double v = strtod(b, &e);
                 if (e != b) scale = float(v);
             }
-            if (!(scale >= 0.0f)) scale = 0.6f;
+            if (!(scale >= 0.0f)) scale = 0.3f;
             if (scale > 1.0f) scale = 1.0f;
             LOGI("gpu: speed blur strength x%.2f (game:\\desfoque.txt; 1.00 is the console)", scale);
         }

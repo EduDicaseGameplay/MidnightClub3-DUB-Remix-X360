@@ -18,6 +18,9 @@
 #include "xdk/hle.h"
 #include "xdk/layout.h"
 
+// xdk/d3d8.cpp: the switched optimizations (game:\ab_test.txt every 10 s, game:\otim_off.txt off)
+extern bool g_perf_opt;
+
 using namespace kernel;
 
 namespace kernel {
@@ -128,6 +131,11 @@ struct Voice {
     bool adopting;   // MC3: taking its mix bins from the SetMixBinVolumes call being drained (made without bins)
     uint32_t output; // MC3: the mix-in buffer it plays through (SetOutputBuffer), 0 for its own mix bins
     bool stopped_by_flush;  // MC3: stopped by an asynchronous FlushEx: packets go back unplayed until a Pause
+    // MC3 (2026-12-06): those packets go back at the pace they would have played (Process, DrainPaced), not at once
+    std::deque<Packet> paced;
+    std::deque<int64_t> paced_due;  // steady ms each one goes back
+    int64_t paced_next;
+    int64_t packet_ms;  // how long the stream's last full packet plays
     uint8_t nbins, bin[8];
     int32_t bin_mb[32];  // by mix bin
     std::vector<float> curve;  // rolloff
@@ -146,7 +154,7 @@ struct Voice {
           loop_start(0), loop_len(0), play_start(0), play_len(0), owned(0), playing(false), looping(false),
           paused(false), sync(false), active(false), ending(false), hold(false), stopping(false), starved_at(-1), pos(0),
           freq(0), pitch(0), pitch_override(false), max_packets(1), callback(0),
-          context(0), volume(1), headroom(1), flags(0), adopting(false), output(0), stopped_by_flush(false), nbins(0), is3d(false), mode(0), min_dist(1), max_dist(1e9f), adpcm_lru(0) {
+          context(0), volume(1), headroom(1), flags(0), adopting(false), output(0), stopped_by_flush(false), paced_next(0), packet_ms(0), nbins(0), is3d(false), mode(0), min_dist(1), max_dist(1e9f), adpcm_lru(0) {
         memset(bin, 0, sizeof(bin));
         memset(bin_mb, 0, sizeof(bin_mb));
         memset(p, 0, sizeof(p));
@@ -292,6 +300,21 @@ void Complete(Voice& v, Packet& pk, uint32_t status) {
         ObjectRef e = FromHandle(pk.context);
         if (e) SetEvent(*e);
     }
+}
+
+// MC3 (2026-12-06): the paced packets of a stopped_by_flush stream (STREAM(Process)) that are due, or all of them, go
+// back flushed; called with g_lock held
+void DrainPaced(Voice& v, bool all, int64_t now) {
+    while (!v.paced.empty() && (all || v.paced_due.front() <= now)) {
+        Complete(v, v.paced.front(), kFlushed);
+        v.paced.pop_front();
+        v.paced_due.pop_front();
+    }
+}
+void DrainPacedAll(bool all) {
+    const int64_t now = host::NowNs() / 1000000;  // NowMs, declared further down
+    for (std::map<uint32_t, Voice>::iterator it = g_voices.begin(); it != g_voices.end(); ++it)
+        if (!it->second.paced.empty()) DrainPaced(it->second, all, now);
 }
 
 // gain of voice channel c on host left and right. A hardware voice holds two channels and owns a run of slots,
@@ -447,6 +470,7 @@ void ReleaseEnded(Voice& v) {
     }
     for (size_t k = 0; k < v.packets.size(); k++) Complete(v, v.packets[k], kFlushed);
     v.packets.clear();
+    DrainPaced(v, true, 0);  // MC3 (2026-12-06)
     v.pos = 0;
     Deactivate(v);
 }
@@ -982,6 +1006,7 @@ void Start() {
                 host::SleepNs(25000000);
                 DsLock lock;
                 if (NowMs() - g_pumped < kPumpMs) continue;
+                DrainPacedAll(!g_perf_opt);  // MC3 (2026-12-06)
                 done.assign(g_done.begin(), g_done.end());
                 g_done.clear();
             }
@@ -1239,6 +1264,7 @@ HLE_STDCALL(DirectSoundDoWork, 0) {
     std::vector<Done> done;
     {
         DsLock lock;
+        DrainPacedAll(!g_perf_opt);  // MC3 (2026-12-06): paced packets that are due (all with the optimizations off)
         done.assign(g_done.begin(), g_done.end());
         g_done.clear();
     }
@@ -1672,6 +1698,7 @@ void MusicEvent(const Voice& v, const char* what, uint32_t a0, uint32_t a1) {
 static void FlushStream(Voice& v) {
     for (size_t k = 0; k < v.packets.size(); k++) Complete(v, v.packets[k], kFlushed);
     v.packets.clear();
+    DrainPaced(v, true, 0);  // MC3 (2026-12-06): the paced ones came after those, and go back after them
     v.pos = 0;
     for (auto it = g_done.begin(); it != g_done.end();) {
         if (it->voice != v.obj) {
@@ -1762,8 +1789,38 @@ STREAM(Process, 3) {
     }
     if (pk.completed_ptr) W32(pk.completed_ptr, 0);
     if (pk.status_ptr) W32(pk.status_ptr, kPacketPending);
+    if (pk.size && v.tag == 1 && v.rate) {  // MC3 (2026-12-06): how long this stream's packets play (paced packets)
+        const uint32_t per_s = std::max<uint32_t>(1, v.channels) * std::max<uint32_t>(1, v.bits / 8) * v.rate;
+        v.packet_ms = int64_t(pk.size) * 1000 / per_s;
+    }
     if (v.stopped_by_flush) {  // FlushEx above: handed back unplayed until XACT starts the stream again
         pk.used = 0;
+        // MC3 (2026-12-06): back at the pace it would have played, not at once. During a song's fade XACT keeps its
+        // stream fed; the console plays those packets, ~0.5 s each, so XACT decodes a few. Handed back at once, each
+        // one made XACT decode the next straight away: ~67 WMA packets of ~26 ms thrown away in the ~1.8 s after
+        // every song change (console log of 2026-12-06 09:41: 61 to 104 decodes in a 10 s window, the freeze just
+        // before the finish line). Not played: the old song is not heard (the reason for stopped_by_flush). Off with
+        // g_perf_opt (game:\ab_test.txt)
+        if (g_perf_opt) {
+            const uint32_t per_s = v.tag == 1 ? std::max<uint32_t>(1, v.channels) * std::max<uint32_t>(1, v.bits / 8) * std::max<uint32_t>(1, v.rate) : 0;
+            // empty packets too, at least 100 ms apart: back at once, XACT kept the stopped stream in a loop of empty
+            // packets, 2 or 3 a frame, for as long as the stream lived (Xenia, 2026-12-06)
+            // MC3 (2026-12-06, second console log): an empty one as long as the stream's full packets. After the fade
+            // XACT goes on decoding the stopped song into packets it hands over empty, one decode (~31 ms) per empty
+            // packet back: at 100 ms that was ~70 decodes in the ~4.4 s before it ends the song
+            int64_t dur = per_s ? int64_t(pk.size) * 1000 / per_s : 100;
+            if (dur < v.packet_ms) dur = v.packet_ms;
+            if (dur < 100) dur = 100;
+            const int64_t now = NowMs();
+            v.paced_next = std::max(now, v.paced_next) + dur;
+            v.paced.push_back(pk);
+            v.paced_due.push_back(v.paced_next);
+            static unsigned told_paced = 0;
+            if (told_paced++ < 8)
+                LOGI("dsound: stream %08X stopped by a flush: packet of %u bytes goes back in %lld ms", v.obj, pk.size,
+                     (long long)(v.paced_next - now));
+            return 0;
+        }
         Complete(v, pk, kFlushed);
         static unsigned told = 0;
         if (told++ < 8) LOGI("dsound: stream %08X stopped by a flush: packet of %u bytes handed back", v.obj, pk.size);
@@ -1843,6 +1900,7 @@ STREAM(FlushEx, 4) {
 // song or a cutscene's stream sound over the current one (PC port). On a running stream PAUSENOACTIVATE resumes it.
 STREAM(Pause, 2) {
     MusicEvent(v, "Pause", a[1], 0);
+    DrainPaced(v, true, 0);  // MC3 (2026-12-06): the stopped song's paced packets go back before the next sound starts
     v.stopped_by_flush = false;  // XACT sets the stream up for its next sound
     switch (a[1]) {
     case 0:

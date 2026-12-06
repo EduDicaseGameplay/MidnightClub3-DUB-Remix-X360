@@ -120,6 +120,15 @@ struct NoYield {
 // JSRF: a thread que chama espera a vez girando (so a do jogo); e o tempo que a thread esperou desde a ultima leitura
 void GuestSpinHere();
 int64_t GuestWaitNs();
+// MC3 (2026-12-06): running totals of the guest lock (guestlock.cpp): the calling thread's wait and waits (spun: ended in
+// its spin), and every hand over with the time from the signal to the next holder
+struct GuestLockTotals {
+    bool spinner;  // read on the spinning (title's) thread: wait_ns, waits and spun are its own
+    int64_t wait_ns;
+    uint32_t waits, spun, handovers;
+    int64_t handover_ns;
+};
+void GuestLockStats(GuestLockTotals& out);
 bool GuestHeld();
 bool GuestRaised();  // MC3 X-19: the current guest thread is at DISPATCH_LEVEL or above (guestlock.cpp)
 // lets the other guest threads run while this host code waits; not at a raised IRQL, where the Xbox never switches
