@@ -106,6 +106,7 @@ void x86_icall(X86Context& ctx, uint8_t* base, uint32_t target) {
     uint64_t e = slot;
     // MC3: an empty slot (0) matched target 0 and called a null pointer (jmp far 0x0008:x lifted as icall 0)
     if (uint32_t(e >> 32) == target && uint32_t(e)) {
+        ctx.last_icall = target;  // MC3 rodada 13: the profiler names the function a sample is in by it (main360.cpp)
         reinterpret_cast<X86Func*>(uintptr_t(uint32_t(e)))(ctx, base);
         return;
     }

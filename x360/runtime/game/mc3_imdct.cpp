@@ -9,7 +9,8 @@
 // Here the block (n floats) is read into a host buffer once, the rotations run on it with the same operations in the
 // same order (x87 values are doubles in the translated code too, memory values floats), and the FFT stays the game's:
 // [decoder+0x400] (0x42F3D0, the SSE one, translated to VMX) on the guest buffer, so the block goes back to the guest
-// before it and comes in again after. Block sizes outside the game's table (n < 64 or n > 2048, the fsin/fcos path) run
+// before it and comes in again after. Since 2026-12-06 that FFT is native too (Fft below, with the A/B switch on), and
+// the block stays on the host from the first rotation to the last. Block sizes outside the game's table (n < 64 or n > 2048, the fsin/fcos path) run
 // the game's code.
 // game:\wmacheck.txt: each block runs the game's code first, then this on the same input; the outputs are compared and
 // the game's kept ("wma imdct: N blocks checked ...").
@@ -29,6 +30,7 @@ using kernel::W16;
 
 extern int64_t g_mc3_wma_ns[10];
 extern uint32_t g_mc3_wma_calls[10];
+extern bool g_perf_opt;
 
 namespace {
 const uint32_t kTables = 0x00439400;  // per n>>7: pointer to the rotation constants
@@ -59,6 +61,139 @@ void In(uint32_t buf, uint32_t n) {
 void Out(uint32_t buf, uint32_t n) {
     for (uint32_t i = 0; i < n; i++) W32(buf + 4 * i, g_h.u[i]);
 }
+
+// MC3 (2026-12-06): the game's SSE FFT (0x42F3D0(buf, log2(n) - 1), the 16-byte aligned path) on g_h, so the block stays
+// on the host for the whole IMDCT. Radix 2, decimation in frequency, n/2 complex values interleaved (re, im), two per
+// vector. The x87 part keeps sin/cos of the stage's angle step and doubles it each stage (doubles here as in the
+// translated code: x87_prec is the identity); the SSE part steps the twiddles two at a time by a recurrence. Every
+// vector operation is the one the translated code uses (__vaddfp, __vsubfp, __vmulfp, the same __vpermwi masks), the
+// moves that went through ctx (movlhps, movhlps, unpckhps) are __vrlimi/__vmrglw with the same lanes: bit for bit the
+// same result. The x87 stack is left as the game leaves it (its emms is a no-op in the translation): three values
+// pushed, C2 cleared.
+uint32_t g_fft_native = 0, g_fft_game = 0;
+
+#define FV(i) __lvx(g_h.f, (i) * 4)
+#define FS(v, i) __stvx((v), g_h.f, (i) * 4)
+
+void Fft(X86Context& ctx, uint32_t n) {
+    const __vector4 zero = __vzero();
+    // x87: m = n/2 (fild word), pi / m, sin and cos, then st0 = -2 sin, st1 = -sin, st2 = cos
+    const double t = 3.14159265358979323846 / double(int16_t(n >> 1));
+    const double sv = std::sin(t), cv = std::cos(t);
+    double a1 = -sv, a0 = a1 + a1, a2 = cv;
+    __declspec(align(16)) float m[4];
+    uint32_t ecx = n;
+    while (ecx > 4) {
+        // the angle doubled: 2 sin cos and 1 - 2 sin^2. Each x87 result goes through ctx.st in the translated code, so
+        // nothing is fused there: the products are stored here too (without it 1 - p became one fnmsub)
+        volatile double pv = a1 * a0, qv = a2 * a0;
+        const double p = pv, q = qv;
+        a2 = 1.0 - p;
+        a1 = q;
+        a0 = q + q;
+        m[0] = 1.0f; m[1] = float(a2); m[2] = 0.0f; m[3] = float(a1);
+        __vector4 x7 = __lvx(m, 0);
+        m[0] = 0.0f; m[1] = float(a0); m[2] = 0.0f; m[3] = float(-a0);
+        const __vector4 x6 = __lvx(m, 0);
+        const uint32_t half = ecx >> 1;
+
+        // the butterflies with twiddles 1 and the first step
+        __vector4 x4 = __vsubfp(zero, x7);
+        {
+            const __vector4 l = __vpermwi(x4, 247), h = __vpermwi(x7, 247);
+            x4 = __vrlimi(l, h, 3, 0);
+        }
+        x4 = __vpermwi(x4, 163);
+        for (uint32_t a = 0, d = half; a < n; a += ecx, d += ecx) {
+            __vector4 x0 = FV(a);
+            const __vector4 x1 = FV(d);
+            const __vector4 x2 = __vaddfp(x0, x1);
+            x0 = __vsubfp(x0, x1);
+            __vector4 x3 = __vpermwi(x0, 190);
+            x3 = __vmulfp(x3, x4);
+            FS(x2, a);
+            x0 = __vrlimi(x0, x3, 3, 2);    // movlhps xmm0, xmm3
+            x3 = __vrlimi(x3, zero, 12, 2);  // movhlps xmm3, xmm5 (zero)
+            x0 = __vaddfp(x0, x3);
+            FS(x0, d);
+        }
+        // the other twiddle pairs
+        for (uint32_t k = 4; k < half; k += 4) {
+            __vector4 x0 = __vmulfp(x7, x6);
+            x0 = __vpermwi(x0, 177);
+            x7 = __vpermwi(x7, 78);
+            x7 = __vaddfp(x7, x0);
+            x0 = __vmulfp(x7, x6);
+            x0 = __vpermwi(x0, 177);
+            x7 = __vpermwi(x7, 78);
+            x7 = __vaddfp(x7, x0);
+            const __vector4 w4 = __vpermwi(x7, 5);
+            const __vector4 w3 = __vmrglw(__vsubfp(zero, x7), x7);  // unpckhps xmm3, xmm7
+            for (uint32_t a = k, d = half + k; a < n; a += ecx, d += ecx) {
+                __vector4 y0 = FV(a);
+                __vector4 y1 = FV(d);
+                const __vector4 y2 = __vaddfp(y0, y1);
+                y0 = __vsubfp(y0, y1);
+                y1 = y0;
+                FS(y2, a);
+                y1 = __vpermwi(y1, 78);
+                y1 = __vmulfp(y1, w3);
+                // mulps xmm0, xmm4 + addps xmm0, xmm1: the translated code (built with /fp:fast) makes these one
+                // vmaddcfp128 (bre360.pe 2026-12-06), so one fused multiply-add here as well
+                y0 = __vmaddfp(y0, w4, y1);
+                FS(y0, d);
+            }
+        }
+        ecx = half;
+    }
+    // the last stage: the two complex values of each vector
+    if (ecx > 2) {
+        for (uint32_t a = 0; a < n; a += 4) {
+            __vector4 x0 = FV(a);
+            const __vector4 x1 = __vrlimi(zero, x0, 12, 2);  // movhlps xmm1, xmm0 (xmm1 zero)
+            x0 = __vrlimi(x0, x1, 3, 0);                      // shufps xmm0, xmm1, 0xE4
+            __vector4 x2 = __vaddfp(x0, x1);
+            x0 = __vsubfp(x0, x1);
+            x2 = __vrlimi(x2, x0, 3, 2);  // movlhps xmm2, xmm0
+            FS(x2, a);
+        }
+    }
+    // bit reversal, complex pairs (two floats)
+    if (n > 4) {
+        uint32_t* u = g_h.u;
+        const uint32_t h = n >> 1;
+        uint32_t* b = u + h;
+        uint32_t c = 0;
+        for (uint32_t a = 0; a < h; a += 4) {
+            if (a < c) {
+                uint32_t s0 = u[a], s1 = u[a + 1];
+                u[a] = u[c]; u[a + 1] = u[c + 1];
+                u[c] = s0; u[c + 1] = s1;
+                s0 = b[a + 2]; s1 = b[a + 3];
+                b[a + 2] = b[c + 2]; b[a + 3] = b[c + 3];
+                b[c + 2] = s0; b[c + 3] = s1;
+            }
+            const uint32_t s0 = u[a + 2], s1 = u[a + 3];
+            u[a + 2] = b[c]; u[a + 3] = b[c + 1];
+            b[c] = s0; b[c + 1] = s1;
+            uint32_t d = h;
+            for (;;) {
+                d >>= 1;
+                if (d > c || d == 0) break;
+                c -= d;
+            }
+            c += d;
+        }
+    }
+    if (n > 4) {
+        x87_push(ctx, a2);
+        x87_push(ctx, a1);
+        x87_push(ctx, a0);
+        ctx.fsw &= ~0x400;
+    }
+}
+#undef FV
+#undef FS
 
 // the game's 0x42F5CC for 64 <= n <= 2048, its x87 stack kept as doubles
 void Imdct(X86Context& ctx, uint32_t obj, uint32_t buf, float scale, uint32_t n, uint32_t scratch_esp) {
@@ -102,15 +237,21 @@ void Imdct(X86Context& ctx, uint32_t obj, uint32_t buf, float scale, uint32_t n,
         A = double(t8);
         wr = tn;
     }
-    Out(buf, n);
-
-    // the game's FFT on the guest buffer: fft(buf, log2(n) - 1), stdcall
-    uint32_t lg = 0;
-    while ((n >> lg) > 1) lg++;
-    ctx.esp = scratch_esp;
-    kernel::CallGuest(ctx, R32(obj + 0x400), buf, lg - 1);
-
-    In(buf, n);
+    const uint32_t fft = R32(obj + 0x400);
+    if (g_perf_opt && fft == 0x42F3D0 && !(buf & 15)) {
+        // the SSE FFT here, the block still on the host
+        Fft(ctx, n);
+        if (g_fft_native++ == 0) LOGI("wma imdct: native FFT (n %u)", n);
+    } else {
+        Out(buf, n);
+        // the game's FFT on the guest buffer: fft(buf, log2(n) - 1), stdcall
+        uint32_t lg = 0;
+        while ((n >> lg) > 1) lg++;
+        ctx.esp = scratch_esp;
+        kernel::CallGuest(ctx, fft, buf, lg - 1);
+        if (g_fft_game++ == 0) LOGI("wma imdct: the game's FFT at %08X (n %u, buffer %08X)", fft, n, buf);
+        In(buf, n);
+    }
     // post rotation: front pairs against back pairs
     double C = 1.0;
     float w = 0.0f, m18 = t5, m1C = t4;

@@ -6,6 +6,7 @@
 #include <deque>
 #include <map>
 #include <math.h>
+#include <string>
 #include <vector>
 
 #include "host.h"
@@ -149,6 +150,20 @@ struct Voice {
     int64_t adpcm_block[2];
     int16_t adpcm_decoded[2][65 * 8];
     int adpcm_lru;
+    // MC3 diagnostic (2026-12-08): the last calls on a buffer, logged once a looping buffer plays on with no call for
+    // 20 s. Console log of the rodada 12: a horn (XACT wave bank region, looping) played from 402 s to the end, into the
+    // menus, with no call that stopped it; the log had no history to say whether a StopEx came and was lost
+    struct Ev {
+        int64_t ms;
+        char op;
+        uint32_t a, b;
+    };
+    Ev hist[12];
+    uint32_t hist_n;
+    int64_t touched_ms;  // the last call of any kind, queued ones too
+    bool hist_logged;
+    uint32_t last_status;  // what GetStatus last answered under g_lock
+    bool orphaned;  // MC3 (2026-12-08): a buffer whose mix-in was let go: silent, as on the console (ForgetOutput)
     Voice()
         : obj(0), stream(false), refs(1), tag(1), channels(1), bits(16), align(2), rate(48000), data(0), bytes(0),
           loop_start(0), loop_len(0), play_start(0), play_len(0), owned(0), playing(false), looping(false),
@@ -159,6 +174,12 @@ struct Voice {
         memset(bin_mb, 0, sizeof(bin_mb));
         memset(p, 0, sizeof(p));
         adpcm_block[0] = adpcm_block[1] = -1;
+        memset(hist, 0, sizeof(hist));
+        hist_n = 0;
+        touched_ms = 0;
+        hist_logged = false;
+        last_status = 0;
+        orphaned = false;
     }
     void ResetAdpcm() {
         adpcm_block[0] = -1;
@@ -178,6 +199,7 @@ std::recursive_mutex g_lock;
 // para nunca segurar g_lock esperando a vez (o mixer pararia).
 std::atomic<int64_t> g_ds_wait_ns(0), g_mix_hold_ns(0);
 std::atomic<int> g_ds_waiters(0);
+void PublishStreams();  // MC3 (2026-12-06): the streams' status as GetStatus reads it while g_lock is taken (below)
 struct DsLock {
     DsLock() {
         if (g_lock.try_lock()) return;
@@ -194,7 +216,10 @@ struct DsLock {
         g_ds_waiters--;
         if (GuestHeld()) g_ds_wait_ns += host::NowNs() - t;
     }
-    ~DsLock() { g_lock.unlock(); }
+    ~DsLock() {
+        PublishStreams();
+        g_lock.unlock();
+    }
 };
 struct MixHold {
     int64_t t;
@@ -202,6 +227,55 @@ struct MixHold {
     ~MixHold() { g_mix_hold_ns += host::NowNs() - t; }
 };
 std::map<uint32_t, Voice> g_voices;
+
+// MC3 (2026-12-06): CDirectSoundStream_GetStatus without waiting for the mixer. Console log of the rodada 8b (heavy race
+// windows): 20 calls a frame at 42 us each, 0.84 ms a frame of the title's thread: the mixer holds g_lock while it mixes
+// a voice (24% of the time with ~23 voices), and the caller gave its guest turn away to wait (DsLock). Each stream's
+// status is published (one aligned 64 bit word: the six flags and starved_at) whenever g_lock is let go (~DsLock, and
+// MixYield before it lets a waiter in), so the word always holds the stream as the last holder of g_lock left it: what
+// GetStatus would read had it got g_lock just before the holder of the moment. GetStatus tries g_lock first and reads
+// the word only when it is taken. As IDirectSoundBuffer_GetStatus since 2026-11-13. With g_perf_opt (game:\ab_test.txt).
+struct StreamPub {
+    volatile uint32_t obj;  // 0: free
+    Voice* v;               // under g_lock only
+    __declspec(align(8)) volatile int64_t val;
+};
+const int kStreamPubs = 32;
+StreamPub g_stream_pub[kStreamPubs];
+int g_stream_pub_n = 0;  // slots in use are below this
+uint32_t g_sgs_fast = 0, g_sgs_locked = 0, g_sgs_checked = 0, g_sgs_stale = 0;
+const int64_t kPubLow = 0x00FFFFFFFFFFFFFFll;
+int64_t PackStream(const Voice& v) {
+    const uint32_t bits = (v.packets.size() < v.max_packets ? 1u : 0u) | (v.active && !v.hold ? 2u : 0u) |
+                          (!v.packets.empty() ? 4u : 0u) | (v.paused || v.sync ? 8u : 0u) | (v.ending ? 16u : 0u) |
+                          (v.stopping ? 32u : 0u) | 128u;
+    return (int64_t(bits) << 56) | (v.starved_at < 0 ? kPubLow : (v.starved_at & kPubLow));
+}
+void PublishStreams() {
+    for (int i = 0; i < g_stream_pub_n; i++)
+        if (g_stream_pub[i].v) g_stream_pub[i].val = PackStream(*g_stream_pub[i].v);
+}
+void AddStreamPub(Voice& v) {  // under g_lock
+    int free_i = -1;
+    for (int i = 0; i < g_stream_pub_n; i++)
+        if (!g_stream_pub[i].obj) { free_i = i; break; }
+    if (free_i < 0) {
+        if (g_stream_pub_n >= kStreamPubs) return;  // GetStatus takes g_lock for it
+        free_i = g_stream_pub_n++;
+    }
+    StreamPub& s = g_stream_pub[free_i];
+    s.v = &v;
+    s.val = PackStream(v);
+    __lwsync();
+    s.obj = v.obj;
+}
+void DropStreamPub(uint32_t obj) {  // under g_lock, before the voice goes
+    for (int i = 0; i < g_stream_pub_n; i++)
+        if (g_stream_pub[i].obj == obj) {
+            g_stream_pub[i].obj = 0;
+            g_stream_pub[i].v = NULL;
+        }
+}
 float g_listener[3] = {}, g_front[3] = {0, 0, 1}, g_top[3] = {0, 1, 0};
 // Completed packets' callbacks, run as the XDK runs them: in DirectSoundDoWork on the title's thread, so they never
 // overlap the title's own stream code. A stream flushed or released runs its own at once, before it is gone.
@@ -339,6 +413,7 @@ void FoldBin(uint32_t b, float x, float out[2]) {
 }
 void MixInGains(const Voice& m, float out[2], int depth) {
     out[0] = out[1] = 0;
+    if (m.orphaned) return;  // MC3 (2026-12-08): a mix-in whose own mix-in was let go
     const float vol = m.volume * m.headroom;
     if (m.output && depth < 4) {
         if (const Voice* next = Find(m.output)) {
@@ -366,11 +441,34 @@ int32_t MixInPitch(const Voice& v) {
     return add;
 }
 
-void ForgetOutput(uint32_t obj) {  // a mix-in let go: who played through it has its own bins again
-    for (std::map<uint32_t, Voice>::iterator it = g_voices.begin(); it != g_voices.end(); ++it)
-        if (it->second.output == obj) it->second.output = 0;
+// MC3 (2026-12-08): a buffer that plays through a mix-in the title lets go goes silent, as on the console, where its
+// output stays the dead mix-in (only the mix-in's own voice takes it to the speakers); it went to its own bins (front
+// left and right) before. Console log of the rodada 12: XACT let go of a traffic car's mix-in with its horn still
+// looping in it, and the horn played from 402 s to the end of the session, into the menus (looping, out 00000000, no
+// call on it). Its next SetOutputBuffer (XACT calls it for each sound it starts, NULL for one with no position) and a
+// buffer made anew at the address end it. Streams keep their own bins, as before.
+void Note(Voice& v, char op, uint32_t a, uint32_t b);
+std::string History(const Voice& v);
+void ForgetOutput(uint32_t obj) {
+    for (std::map<uint32_t, Voice>::iterator it = g_voices.begin(); it != g_voices.end(); ++it) {
+        Voice& o = it->second;
+        if (o.output != obj) continue;
+        o.output = 0;
+        if (o.stream) continue;
+        o.orphaned = true;
+        Note(o, 'O', obj, o.playing ? 1u : 0u);
+        static int told = 0;
+        if (o.playing && told++ < 32)
+            LOGW("dsound: mix-in %08X let go while buffer %08X plays through it (looping %d, data %08X play %u+%u, refs %d): "
+                 "silent until its next SetOutputBuffer; last calls:%s",
+                 obj, o.obj, int(o.looping), o.data, o.play_start, o.play_len, o.refs, History(o).c_str());
+    }
 }
 void Levels(Voice& v, float g[2][2]) {
+    if (v.orphaned) {  // MC3 (2026-12-08), ForgetOutput
+        g[0][0] = g[0][1] = g[1][0] = g[1][1] = 0;
+        return;
+    }
     if (v.output) {
         if (const Voice* m = Find(v.output)) {
             float out[2];
@@ -453,6 +551,31 @@ void Levels(Voice& v, float g[2][2]) {
 
 // a stream goes quiet: the synch hold ends, a started one loses its pause as well
 int64_t NowMs() { return host::NowNs() / 1000000; }
+void Touch(Voice& v) {
+    v.touched_ms = NowMs();
+    v.hist_logged = false;
+}
+void Note(Voice& v, char op, uint32_t a, uint32_t b) {
+    Voice::Ev& e = v.hist[v.hist_n++ % 12];
+    e.ms = NowMs();
+    e.op = op;
+    e.a = a;
+    e.b = b;
+    Touch(v);
+}
+// the last calls, oldest first, with how long ago
+std::string History(const Voice& v) {
+    const int64_t now = NowMs();
+    std::string h;
+    const uint32_t n = v.hist_n < 12 ? v.hist_n : 12;
+    for (uint32_t k = 0; k < n; k++) {
+        const Voice::Ev& e = v.hist[(v.hist_n - n + k) % 12];
+        char b[64];
+        _snprintf(b, sizeof(b), " %c(%X,%X)-%.1fs", e.op, e.a, e.b, double(now - e.ms) / 1000.0);
+        h += b;
+    }
+    return h;
+}
 
 void Deactivate(Voice& v) {
     v.sync = false;
@@ -465,6 +588,7 @@ void Deactivate(Voice& v) {
 // stream's packets still queued complete as flushed, their callbacks run in DirectSoundDoWork as any others.
 void ReleaseEnded(Voice& v) {
     if (!v.stream) {
+        Note(v, 'E', 0, 0);
         v.playing = false;
         return;
     }
@@ -556,6 +680,7 @@ void DrainPendLocked() {
         }
         Voice* v = Find(p.obj);
         if (!v) continue;
+        Touch(*v);
         switch (p.kind) {
             case kPendVolume: v->volume = Db(int32_t(p.v[0])); break;
             case kPendFreq: v->freq = p.v[0]; v->pitch_override = false; break;
@@ -607,6 +732,10 @@ void QueuePend(uint32_t obj, uint32_t kind, const uint32_t* v, int n) {
 struct PosVal {
     uint32_t play, write;
     uint32_t status;  // MC3: DSBSTATUS as GetStatus gives it
+    // MC3 diagnostic (2026-12-08): GetStatus answers given from here (g_lock taken), the last one and when
+    uint32_t pub_answers, pub_last;
+    int64_t pub_ms;
+    PosVal() : play(0), write(0), status(0), pub_answers(0), pub_last(0), pub_ms(0) {}
 };
 std::map<uint32_t, PosVal> g_pos;
 CRITICAL_SECTION g_pos_cs;
@@ -629,7 +758,10 @@ void PublishPos(const Voice& v) {
     PosOf(v, pv.play, pv.write);
     pv.status = (v.playing ? 1u : 0u) | (v.playing && v.looping ? 4u : 0u);
     EnterCriticalSection(&g_pos_cs);
-    g_pos[v.obj] = pv;
+    PosVal& e = g_pos[v.obj];  // the counts of the published answers stay
+    e.play = pv.play;
+    e.write = pv.write;
+    e.status = pv.status;
     LeaveCriticalSection(&g_pos_cs);
 }
 
@@ -637,6 +769,7 @@ std::map<uint32_t, Voice>::iterator MixYield(std::map<uint32_t, Voice>::iterator
     PublishPos(it->second);
     if (!g_ds_waiters.load()) return ++it;
     uint32_t key = it->first;
+    PublishStreams();
     g_lock.unlock();
     SwitchToThread();
     g_lock.lock();
@@ -737,6 +870,41 @@ void DumpWrite(FILE* f, const float* x, uint32_t frames) {
         b[i] = int16_t(uint16_t(s) >> 8 | uint16_t(s) << 8);
     }
     fwrite(b, 4, frames, f);
+}
+
+// MC3 diagnostic (2026-12-08): a looping buffer playing with no call for 20 s, and its last calls (oldest first):
+// P Play (flags, was playing), S Stop (was playing), X StopEx (flags, playing|instant<<1|amp phase<<4|amp release<<8),
+// R SetPlayRegion, L SetLoopRegion, D SetBufferData, e SetEG, G GetStatus answer under g_lock changed, E envelope ended
+// in the mixer, a AddRef, r Release (refs left), O its mix-in let go (mix-in, was playing). Each again only after a new
+// call. Silent ones (mix-in let go) after 20 s, up to 16 a session; the others after 60 s, up to 8: the engines of the
+// cars at the start line went 20 s with no call (Xenia, 2026-12-08) and took the whole quota.
+void LogUntouchedLoops() {
+    static int logged_silent = 0, logged_other = 0;
+    if (logged_silent >= 16 && logged_other >= 8) return;
+    const int64_t now = NowMs();
+    for (std::map<uint32_t, Voice>::iterator it = g_voices.begin(); it != g_voices.end(); ++it) {
+        Voice& v = it->second;
+        if (v.stream || !v.playing || !v.looping || v.hist_logged || !v.touched_ms) continue;
+        int& logged = v.orphaned ? logged_silent : logged_other;
+        if (logged >= (v.orphaned ? 16 : 8) || now - v.touched_ms < (v.orphaned ? 20000 : 60000)) continue;
+        v.hist_logged = true;
+        logged++;
+        const std::string h = History(v);
+        uint32_t pa = 0, pl = 0;
+        int64_t pm = 0;
+        EnterCriticalSection(&g_pos_cs);
+        std::map<uint32_t, PosVal>::iterator pv = g_pos.find(v.obj);
+        if (pv != g_pos.end()) {
+            pa = pv->second.pub_answers;
+            pl = pv->second.pub_last;
+            pm = pv->second.pub_ms;
+        }
+        LeaveCriticalSection(&g_pos_cs);
+        LOGW("dsound: looping buffer %08X plays with no call for %.0f s (data %08X play %u+%u vol %.2f refs %d amp phase %u%s); "
+             "GetStatus from the published status %u times, the last %X %.1f s ago; last calls:%s",
+             v.obj, double(now - v.touched_ms) / 1000.0, v.data, v.play_start, v.play_len, double(v.volume), v.refs,
+             unsigned(v.mod.amp.phase), v.orphaned ? ", silent: its mix-in was let go" : "", pa, pl, pm ? double(now - pm) / 1000.0 : -1.0, h.c_str());
+    }
 }
 
 void Render(float* out, uint32_t frames) {
@@ -922,6 +1090,9 @@ void Render(float* out, uint32_t frames) {
              unsigned(g_voices.size()), diag_max_playing, double(g_mix_hold_ns.exchange(0)) / 1e6, double(g_ds_wait_ns.exchange(0)) / 1e6);
         LOGI("dsound: mix peak %.2f, %u samples over 1.0, limiter down to %.2f; streams refilled late %d times (%lld ms silent)",
              double(g_mix_peak), g_clip_frames, double(g_lim_min), g_gap_n, (long long)g_gap_ms);
+        LOGI("dsound: stream GetStatus so far: %u from the published word, %u under g_lock (%u checked, %u stale)", g_sgs_fast,
+             g_sgs_locked, g_sgs_checked, g_sgs_stale);
+        LogUntouchedLoops();
         for (int k = 0; k < 3 && g_loud[k].peak > 0; k++) {
             const Voice* lv = Find(g_loud[k].obj);
             if (!lv) continue;
@@ -1006,7 +1177,7 @@ void Start() {
                 host::SleepNs(25000000);
                 DsLock lock;
                 if (NowMs() - g_pumped < kPumpMs) continue;
-                DrainPacedAll(!g_perf_opt);  // MC3 (2026-12-06)
+                DrainPacedAll(false);  // MC3 (2026-12-06)
                 done.assign(g_done.begin(), g_done.end());
                 g_done.clear();
             }
@@ -1264,7 +1435,7 @@ HLE_STDCALL(DirectSoundDoWork, 0) {
     std::vector<Done> done;
     {
         DsLock lock;
-        DrainPacedAll(!g_perf_opt);  // MC3 (2026-12-06): paced packets that are due (all with the optimizations off)
+        DrainPacedAll(false);  // MC3 (2026-12-06): paced packets that are due
         done.assign(g_done.begin(), g_done.end());
         g_done.clear();
     }
@@ -1369,6 +1540,7 @@ HLE_STDCALL(IDirectSound_GetCaps, 2) {
     static uint32_t buf_##name(Voice& v, const Args& a)
 
 BUFFER(Release, 1) {
+    Note(v, 'r', uint32_t(v.refs - 1), 0);
     if (--v.refs > 0) return uint32_t(v.refs);
     if (v.owned) mem::FreeContiguous(v.owned);
     uint32_t obj = v.obj;
@@ -1381,7 +1553,10 @@ BUFFER(Release, 1) {
     mem::FreeSystem(obj);
     return 0;
 }
-BUFFER(AddRef, 1) { return uint32_t(++v.refs); }  // JSRF: 0x19E4F7
+BUFFER(AddRef, 1) {
+    Note(v, 'a', uint32_t(v.refs + 1), 0);
+    return uint32_t(++v.refs);
+}  // JSRF: 0x19E4F7
 BUFFER(Unlock, 5) { return 0; }
 BUFFER(GetVoiceProperties, 2) { return GetVoiceProperties(v, a[1]); }
 BUFFER(Set3DVoiceData, 2) { return Set3DVoiceData(v, a[1]); }
@@ -1396,8 +1571,12 @@ HLE_STDCALL(IDirectSoundBuffer_SetPitch, 2) {
     return 0;
 }
 BUFFER(SetLFO, 2) { return SetLFO(v, a[1]); }
-BUFFER(SetEG, 2) { return SetEG(v, a[1]); }
+BUFFER(SetEG, 2) {
+    Note(v, 'e', a[1], 0);
+    return SetEG(v, a[1]);
+}
 BUFFER(SetBufferData, 3) {
+    Note(v, 'D', a[1], a[2]);
     if (a[1] == v.data && a[2] == v.bytes) {
         v.pos = 0;
         v.play_start = v.loop_start = 0;
@@ -1421,6 +1600,7 @@ BUFFER(SetBufferData, 3) {
 BUFFER(Play, 4) {
     LOG_FIRST(24, "dsound: Play obj=%08X data=%08X bytes=%u play %u+%u loop %u+%u flags=%X", v.obj, v.data, v.bytes, v.play_start,
               v.play_len, v.loop_start, v.loop_len, a[3]);
+    Note(v, 'P', a[3], v.playing ? 1u : 0u);
     // VOICE_ON only for a voice that is not running (0x3C7CB5): one still releasing goes on releasing
     if (!v.playing) v.mod.On();
     v.playing = true;
@@ -1430,6 +1610,7 @@ BUFFER(Play, 4) {
     return 0;
 }
 BUFFER(Stop, 1) {
+    Note(v, 'S', v.playing ? 1u : 0u, 0);
     v.playing = false;
     return 0;
 }
@@ -1437,6 +1618,8 @@ BUFFER(Stop, 1) {
 // envelopes (VOICE_RELEASE) and the buffer plays on until the amplitude one has run out, DSBSTOPEX_RELEASEWAVEFORM
 // (2) with it also leaves the loop so the buffer plays out to its end. A zero release time stops it at once.
 BUFFER(StopEx, 4) {
+    Note(v, 'X', a[3], (v.playing ? 1u : 0u) | (v.mod.Instant() ? 2u : 0u) | (uint32_t(v.mod.amp.phase) << 4) |
+                           (uint32_t(v.mod.amp.release) << 8));
     if (!v.playing) return 0;
     if (!(a[3] & 1)) {
         v.playing = false;
@@ -1452,6 +1635,7 @@ BUFFER(SetPlayRegion, 3) {
     // MC3 X-19 (2026-11-11): as the PC port's dsound.cpp. The BRE took this call for SetBufferData whenever the buffer
     // had no bytes or the start passed 0x10000 (its 0x000FE060 was SetBufferData); MC3's really is SetPlayRegion, an
     // offset into the wave bank, and that turned it into an address: the title screen played code at 0x437B8
+    Note(v, 'R', a[1], a[2]);
     if (a[1] > v.bytes || a[2] > v.bytes - a[1]) {
         LOG_FIRST(16, "dsound: SetPlayRegion obj=%08X %u+%u outside its %u bytes, refused", v.obj, a[1], a[2], v.bytes);
         return 0x88780032u;  // DSERR_INVALIDCALL
@@ -1464,6 +1648,7 @@ BUFFER(SetPlayRegion, 3) {
     return 0;
 }
 BUFFER(SetLoopRegion, 3) {
+    Note(v, 'L', a[1], a[2]);
     if (a[1] > v.play_len || a[2] > v.play_len - a[1]) return 0x88780032u;
     v.loop_start = a[1];
     v.loop_len = a[2] ? a[2] : v.play_len - a[1];
@@ -1476,13 +1661,22 @@ HLE_STDCALL(IDirectSoundBuffer_GetStatus, 2) {
     if (g_lock.try_lock()) {
         Voice* v = Find(a[0]);
         if (v) status = (v->playing ? 1u : 0u) | (v->playing && v->looping ? 4u : 0u);  // DSBSTATUS_PLAYING, _LOOPING
+        if (v && status != v->last_status) {
+            v->last_status = status;
+            Note(*v, 'G', status, 0);
+        }
         g_lock.unlock();
         if (!v) return 0x80004005u;
     } else {
         EnterCriticalSection(&g_pos_cs);
         std::map<uint32_t, PosVal>::iterator it = g_pos.find(a[0]);
         bool got = it != g_pos.end();
-        if (got) status = it->second.status;
+        if (got) {
+            status = it->second.status;
+            it->second.pub_answers++;
+            it->second.pub_last = status;
+            it->second.pub_ms = NowMs();
+        }
         LeaveCriticalSection(&g_pos_cs);
         if (!got) {
             DsLock lock;
@@ -1606,6 +1800,7 @@ uint32_t SetOutput(Voice& v, uint32_t out) {
         m = mv ? mv->output : 0;
     }
     v.output = out;
+    v.orphaned = false;  // MC3 (2026-12-08), ForgetOutput
     static unsigned told = 0;
     if (out && told++ < 12) {
         const Voice* mv = Find(out);
@@ -1640,6 +1835,7 @@ static uint32_t NewStream(uint32_t desc, uint32_t out) {
     v.stream = true;
     uint32_t flags = R32(desc);
     v.max_packets = std::max<uint32_t>(R32(desc + 4), 1);
+    AddStreamPub(v);
     ReadFormat(v, R32(desc + 8));
     v.callback = R32(desc + 12);
     v.context = R32(desc + 16);
@@ -1737,6 +1933,7 @@ STREAM(Release, 1) {
     if (--v.refs > 0) return uint32_t(v.refs);
     FlushStream(v);
     uint32_t obj = v.obj;
+    DropStreamPub(obj);
     ForgetPos(obj);
     g_voices.erase(obj);
     ForgetOutput(obj);
@@ -1753,7 +1950,7 @@ STREAM(GetInfo, 2) {
 }
 // audio::StreamStatus has the bits, and why a starved stream short of its Discontinuity still says PLAYING. A stream
 // releasing under FlushEx keeps PLAYING until its release ends, which XACT and the music player wait on (PC port).
-STREAM(GetStatus, 2) {
+static uint32_t StreamGetStatus(Voice& v, const Args& a) {
     audio::StreamState st;
     st.free_slot = v.packets.size() < v.max_packets;
     st.running = v.active && !v.hold;
@@ -1764,6 +1961,59 @@ STREAM(GetStatus, 2) {
     st.starved_ms = v.starved_at < 0 ? -1 : NowMs() - v.starved_at;
     W32(a[1], audio::StreamStatus(st));
     return 0;
+}
+HLE_STDCALL(CDirectSoundStream_GetStatus, 2) {
+    uint32_t r;
+    std::vector<Done> flushed;
+    if (g_perf_opt && g_lock.try_lock()) {
+        Voice* v = Find(a[0]);
+        r = v ? StreamGetStatus(*v, a) : 0x80004005u;
+        // check: with g_lock free the published word must be the stream as it is (every release publishes)
+        for (int i = 0; v && i < g_stream_pub_n; i++)
+            if (g_stream_pub[i].obj == a[0]) {
+                g_sgs_checked++;
+                const int64_t want = PackStream(*v), got = g_stream_pub[i].val;
+                if (got != want && ++g_sgs_stale <= 8)
+                    LOGW("dsound: stream %08X published status %016llX, the stream is %016llX", a[0], (unsigned long long)got,
+                         (unsigned long long)want);
+            }
+        flushed.swap((*FlushedList()));
+        g_lock.unlock();  // nothing changed: no PublishStreams
+    } else {
+        if (g_perf_opt) {
+            // g_lock taken (the mixer, most of the time): the published word
+            const uint32_t obj = a[0];
+            for (int i = 0; i < g_stream_pub_n; i++) {
+                if (g_stream_pub[i].obj != obj) continue;
+                __lwsync();
+                const int64_t val = g_stream_pub[i].val;
+                const uint32_t bits = uint32_t(uint64_t(val) >> 56);
+                if (!(bits & 128u) || g_stream_pub[i].obj != obj) break;
+                const int64_t low = val & kPubLow;
+                audio::StreamState st;
+                st.free_slot = (bits & 1u) != 0;
+                st.running = (bits & 2u) != 0;
+                st.has_packets = (bits & 4u) != 0;
+                st.paused = (bits & 8u) != 0;
+                st.ending = (bits & 16u) != 0;
+                st.stopping = (bits & 32u) != 0;
+                st.starved_ms = low == kPubLow ? -1 : NowMs() - low;
+                W32(a[1], audio::StreamStatus(st));
+                if ((++g_sgs_fast & 0xFFF) == 0)
+                    LOGI("dsound: stream GetStatus %u from the published word, %u under g_lock (%u checked, %u stale)",
+                         g_sgs_fast, g_sgs_locked, g_sgs_checked, g_sgs_stale);
+                return 0;
+            }
+        }
+        // as the STREAM calls (and as before with g_perf_opt off)
+        DsLock lock;
+        Voice* v = Find(a[0]);
+        r = v ? StreamGetStatus(*v, a) : 0x80004005u;
+        flushed.swap((*FlushedList()));
+    }
+    g_sgs_locked++;
+    Run(ctx, flushed);
+    return r;
 }
 STREAM(Process, 3) {
     uint32_t in = a[1];
@@ -1799,9 +2049,12 @@ STREAM(Process, 3) {
         // stream fed; the console plays those packets, ~0.5 s each, so XACT decodes a few. Handed back at once, each
         // one made XACT decode the next straight away: ~67 WMA packets of ~26 ms thrown away in the ~1.8 s after
         // every song change (console log of 2026-12-06 09:41: 61 to 104 decodes in a 10 s window, the freeze just
-        // before the finish line). Not played: the old song is not heard (the reason for stopped_by_flush). Off with
-        // g_perf_opt (game:\ab_test.txt)
-        if (g_perf_opt) {
+        // before the finish line). Not played: the old song is not heard (the reason for stopped_by_flush). Always on
+        // since 2026-12-06 19:30 (a fix, not an optimization, so out of game:\ab_test.txt). The reason given then (the
+        // OFF windows bringing the runaway back) was wrong: the console log of the rodada 8b shows the same decoded
+        // volume in both states, the slow decodes there are normal 88 KB ones that cross the 30 ms log limit only in
+        // the slower OFF state (KNOWN_ISSUES X-50).
+        {
             const uint32_t per_s = v.tag == 1 ? std::max<uint32_t>(1, v.channels) * std::max<uint32_t>(1, v.bits / 8) * std::max<uint32_t>(1, v.rate) : 0;
             // empty packets too, at least 100 ms apart: back at once, XACT kept the stopped stream in a loop of empty
             // packets, 2 or 3 a frame, for as long as the stream lived (Xenia, 2026-12-06)

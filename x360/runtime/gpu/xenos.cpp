@@ -33,6 +33,8 @@
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
 
+extern bool g_perf_opt;  // game:\ab_test.txt (render_thread.cpp)
+
 namespace gpu {
 
 namespace {
@@ -426,7 +428,7 @@ public:
     XenosBackend()
         : d3d_(NULL), dev_(NULL), host_bb_(NULL), rt_(NULL), ds_(NULL), owner_(0), out_w_(1280), out_h_(720), hd_targets_(false), hiz_on_(false), msaa_(false), aniso_(false), hidef_(false), wide_tv_(false), mode_now_(-1), present_sharp_ps_(NULL), wide_shift_now_(1e9f), wide_scale_now_(1e9f), hud_next_(0xFFFFFFFFu), hud_side_(0),
           guest_w_(640), guest_h_(480), osd_tex_(NULL), osd_seq_(0), blit_vs_(NULL), blit_ps_(NULL), solid_ps_(NULL), present_ps_(NULL), blit_shown_(false), movie_tex_(NULL), movie_last_(NULL), blit_decl_(NULL), vs_fixed_last_(true),
-          vsc_epoch_(0), gc_hit_(0), gc_miss_(0), gc_store_(0), last_vs_(NULL), cur_decl_(NULL), cur_vs_(NULL), cur_ps_(NULL), pk_ps_(NULL), pk_gen_(0), pk_handle_(0), pk_sblend_(false), cur_vp_w_(0), cur_vp_h_(0), vs_memo_prog_(NULL), vs_memo_regs_(0), vs_memo_(NULL), surf_w_(0), surf_h_(0), surf_z_(0), cap_(NULL), cap_n_(0), cap_draw_(0), vcache_bytes_(0), vc_hit_(0), vc_miss_(0), vc_none_(0), px_gen_(0), ff_w_(0), ff_h_(0), frames_(0), draws_(0), skip_assemble_(0), skip_bind_(0), skip_shader_(0),
+          vsc_epoch_(0), gc_hit_(0), gc_miss_(0), gc_store_(0), gpu_bytes_(0), gpu_draws_(0), up_draws_(0), gpu_made_(0), gpu_failed_(0), up_bytes_(0), gpu_skip_bytes_(0), gpu_low_mem_(false), gpu_drops_(0), gpu_free_mb_(0), last_vs_(NULL), cur_decl_(NULL), cur_vs_(NULL), cur_ps_(NULL), pk_ps_(NULL), pk_gen_(0), pk_handle_(0), pk_sblend_(false), cur_vp_w_(0), cur_vp_h_(0), vs_memo_prog_(NULL), vs_memo_regs_(0), vs_memo_(NULL), surf_w_(0), surf_h_(0), surf_z_(0), cap_(NULL), cap_n_(0), cap_draw_(0), vcache_bytes_(0), vc_hit_(0), vc_miss_(0), vc_none_(0), px_gen_(0), ff_w_(0), ff_h_(0), frames_(0), draws_(0), skip_assemble_(0), skip_bind_(0), skip_shader_(0),
           skip_prims_(0), memo_ok_(false), ps_known_(false), vs_known_(false), ff_loaded_(false), tail_known_(false),
           depth_ps_(NULL), edram_ds_(NULL), depth_saves_(0), depth_restores_(0), depth_copies_(0), queries_made_(0),
           reports_done_(0), aud_points_(0), aud_sprites_(0), aud_vblend_(0), written_gpu_copies_(0) {
@@ -683,9 +685,30 @@ private:
         uint16_t regs;
         Topology topology;
         bool pretransformed, seen, skip;
+        // MC3 rodada 13 (2026-12-10, g_perf_opt): the same vertices and indices in buffers of the GPU, drawn from there
+        D3DVertexBuffer* gvb;
+        D3DIndexBuffer* gib;
+        uint32_t gpu_bytes, hits;
         GCache() : verts(NULL), idx(NULL), bytes(0), icount(0), vertex_count(0), frame(0), misses(0), nregs(0), nsrc(0), sig(0), regs(0),
-                   topology(kTopTriangles), pretransformed(false), seen(false), skip(false) {}
+                   topology(kTopTriangles), pretransformed(false), seen(false), skip(false), gvb(NULL), gib(NULL), gpu_bytes(0), hits(0) {}
     };
+    // MC3 rodada 13: buffers let go wait for the GPU to pass the fence of the frame they were last drawn in
+    struct GpuFree {
+        D3DVertexBuffer* vb;
+        D3DIndexBuffer* ib;
+        uint32_t bytes;
+        DWORD fence;
+    };
+    std::vector<GpuFree> gpu_free_;
+    size_t gpu_bytes_;
+    uint32_t gpu_draws_, up_draws_, gpu_made_, gpu_failed_;
+    uint64_t up_bytes_, gpu_skip_bytes_;
+    bool gpu_low_mem_;
+    uint32_t gpu_drops_, gpu_free_mb_;
+    void GuardGpuGeometry();
+    bool GpuGeometry(GCache& g);
+    void ReleaseGpuGeometry(GCache& g);
+    void FreeGpuGeometry(bool all);
     std::unordered_map<uint64_t, GCache> gcache_;
     uint32_t gc_hit_, gc_miss_, gc_store_;
     GCache* LookupGeometry(const State& s, uint32_t prim, uint32_t index_va, uint32_t count, const uint8_t* ip, uint64_t& index_sig);
@@ -2264,6 +2287,7 @@ uint64_t XenosBackend::GeometrySig(const GCache& g, uint64_t index_sig) {
 }
 
 void XenosBackend::DropGeometry(GCache& g) {
+    ReleaseGpuGeometry(g);
     if (g.verts) {
         free(g.verts);
         vcache_bytes_ -= g.bytes;
@@ -2271,6 +2295,121 @@ void XenosBackend::DropGeometry(GCache& g) {
     g.verts = NULL;
     g.idx = NULL;
     g.bytes = 0;
+}
+
+// MC3 rodada 13 (2026-12-10): every draw copied its vertices and indices into the command buffer
+// (DrawIndexedPrimitiveUP), the cached ones too: ~4 KB a draw, ~5 MB a frame in the race (console log of 2026-12-09:
+// draw calls 10.2 ms of the renderer's 43 ms a frame). With g_perf_opt a geometry cache entry drawn again gets its
+// own vertex and index buffers, filled once, and its draws only point the GPU at them. Up to kGpuGeometryBytes; one
+// let go (changed by the title, unused for a minute, trimmed) is released once the GPU is past the frame that drew it.
+//
+// Console, 2026-12-11 (logs\console\mc3_360_20261211_0106_rodada13_queda.log): with 48 MB allowed the host memory went
+// from 100 MB free at 110 s to 0 at 174 s and the game went back to the dashboard ("host allocation of 3048 bytes
+// failed"); the best tested release stays at ~85 MB free in a race. Each buffer takes whole 4 KB pages (counted so
+// now), the budget is 32 MB, and the real free memory guards it: no new buffer under kGpuStopFree, and all of them let
+// go under kGpuDropFree (GuardGpuGeometry, every 30 frames).
+const size_t kGpuGeometryBytes = 32u << 20;
+const size_t kGpuStopFree = 64u << 20, kGpuDropFree = 40u << 20;
+inline uint32_t GpuPages(uint32_t bytes) { return (bytes + 4095u) & ~4095u; }
+bool XenosBackend::GpuGeometry(GCache& g) {
+    if (g.gvb) return true;
+    if (!g.verts || !g.idx || !g.icount || !g.vertex_count || ++g.hits < 3) return false;
+    const uint32_t vbytes = g.vertex_count * g.nregs * 16, ibytes = g.icount * 4;
+    const uint32_t taken = GpuPages(vbytes) + GpuPages(ibytes);
+    if (gpu_low_mem_ || gpu_bytes_ + taken > kGpuGeometryBytes) {
+        gpu_skip_bytes_ += vbytes + ibytes;
+        return false;
+    }
+    D3DVertexBuffer* vb = NULL;
+    D3DIndexBuffer* ib = NULL;
+    if (FAILED(dev_->CreateVertexBuffer(vbytes, 0, 0, D3DPOOL_DEFAULT, &vb, NULL)) || !vb ||
+        FAILED(dev_->CreateIndexBuffer(ibytes, 0, D3DFMT_INDEX32, D3DPOOL_DEFAULT, &ib, NULL)) || !ib) {
+        if (vb) vb->Release();
+        if (ib) ib->Release();
+        gpu_failed_++;
+        g.hits = 0;  // not again at once
+        LOG_FIRST(4, "gpu: a buffer of the GPU for cached geometry failed (%u + %u bytes, %u MB in use)", vbytes, ibytes,
+                  unsigned(gpu_bytes_ >> 20));
+        return false;
+    }
+    void* p = NULL;
+    if (FAILED(vb->Lock(0, vbytes, &p, 0)) || !p) {
+        vb->Release();
+        ib->Release();
+        gpu_failed_++;
+        g.hits = 0;
+        return false;
+    }
+    memcpy(p, g.verts, vbytes);
+    vb->Unlock();
+    p = NULL;
+    if (FAILED(ib->Lock(0, ibytes, &p, 0)) || !p) {
+        vb->Release();
+        ib->Release();
+        gpu_failed_++;
+        g.hits = 0;
+        return false;
+    }
+    memcpy(p, g.idx, ibytes);
+    ib->Unlock();
+    g.gvb = vb;
+    g.gib = ib;
+    g.gpu_bytes = taken;
+    gpu_bytes_ += g.gpu_bytes;
+    gpu_made_++;
+    return true;
+}
+void XenosBackend::ReleaseGpuGeometry(GCache& g) {
+    g.hits = 0;
+    if (!g.gvb) return;
+    GpuFree f = {g.gvb, g.gib, g.gpu_bytes, dev_->InsertFence()};
+    gpu_free_.push_back(f);
+    g.gvb = NULL;
+    g.gib = NULL;
+    g.gpu_bytes = 0;
+}
+void XenosBackend::GuardGpuGeometry() {
+    MEMORYSTATUS ms;
+    GlobalMemoryStatus(&ms);
+    // game:\gpufree_teste.txt: N MB taken from what is free, to see the guard work where memory is plenty (Xenia)
+    static int test_mb = -1;
+    if (test_mb < 0) {
+        test_mb = 0;
+        if (FILE* f = fopen("game:\\gpufree_teste.txt", "rb")) {
+            if (fscanf(f, "%d", &test_mb) != 1 || test_mb < 0) test_mb = 0;
+            fclose(f);
+            LOGI("gpu: test, %d MB taken from the free host memory the GPU buffers guard sees", test_mb);
+        }
+    }
+    const SIZE_T cut = SIZE_T(test_mb) << 20;
+    ms.dwAvailPhys = ms.dwAvailPhys > cut ? ms.dwAvailPhys - cut : 0;
+    gpu_free_mb_ = unsigned(ms.dwAvailPhys >> 20);
+    gpu_low_mem_ = ms.dwAvailPhys < kGpuStopFree;
+    if (ms.dwAvailPhys >= kGpuDropFree || !gpu_bytes_) return;
+    unsigned n = 0;
+    for (std::unordered_map<uint64_t, GCache>::iterator it = gcache_.begin(); it != gcache_.end(); ++it)
+        if (it->second.gvb) {
+            ReleaseGpuGeometry(it->second);
+            n++;
+        }
+    gpu_drops_++;
+    LOG_FIRST(16, "gpu: %u MB of host memory free, under %u: the %u buffers of the GPU for cached geometry let go",
+              unsigned(ms.dwAvailPhys >> 20), unsigned(kGpuDropFree >> 20), n);
+}
+void XenosBackend::FreeGpuGeometry(bool all) {
+    size_t k = 0;
+    for (size_t i = 0; i < gpu_free_.size(); i++) {
+        GpuFree& f = gpu_free_[i];
+        if (!all && dev_->IsFencePending(f.fence)) {
+            gpu_free_[k++] = f;
+            continue;
+        }
+        if (all) dev_->BlockOnFence(f.fence);
+        f.vb->Release();
+        f.ib->Release();
+        gpu_bytes_ -= f.bytes;
+    }
+    gpu_free_.resize(k);
 }
 
 XenosBackend::GCache* XenosBackend::LookupGeometry(const State& s, uint32_t prim, uint32_t index_va, uint32_t count, const uint8_t* ip,
@@ -2562,9 +2701,11 @@ void XenosBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     const float* verts = NULL;
     const uint32_t* idx = NULL;
     uint32_t idx_count = 0;
+    GCache* hit_geo = NULL;  // MC3 rodada 13
     if (geo && geo->verts) {
         if (GeometrySig(*geo, index_sig) == geo->sig) {
             gc_hit_++;
+            hit_geo = geo;
             a.direct_prim = 0;
             a.direct_count = 0;
             a.regs = geo->regs;
@@ -2765,11 +2906,29 @@ void XenosBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
         skip_prims_++;
         return;
     }
+    // MC3 rodada 13: a cached geometry's own buffers of the GPU, with g_perf_opt (GpuGeometry)
+    const bool from_gpu = g_perf_opt && hit_geo && GpuGeometry(*hit_geo);
+    if (from_gpu) {
+        dev_->SetStreamSource(0, hit_geo->gvb, 0, a.nregs * 16);
+        dev_->SetIndices(hit_geo->gib);
+        gpu_draws_++;
+    } else {
+        up_draws_++;
+        up_bytes_ += uint64_t(a.vertex_count) * a.nregs * 16 + uint64_t(n) * 4;
+    }
     D3DQuery* counted = BeginCounted(s);
     for (int pass = 0; pass < (signed_op ? 2 : 1); pass++) {
         if (pass) SignedSecondPass(blend_op);
-        if (!g_nodraw) dev_->DrawIndexedPrimitiveUP(pt, 0, a.vertex_count, prims, idx, D3DFMT_INDEX32, verts, a.nregs * 16);
+        if (!g_nodraw) {
+            if (from_gpu) dev_->DrawIndexedPrimitive(pt, 0, 0, a.vertex_count, 0, prims);
+            else dev_->DrawIndexedPrimitiveUP(pt, 0, a.vertex_count, prims, idx, D3DFMT_INDEX32, verts, a.nregs * 16);
+        }
         if (!pass) EndCounted(counted);
+    }
+    if (from_gpu) {
+        // nothing after this draws through stream 0 or the indices thinking they are the ring's
+        dev_->SetStreamSource(0, NULL, 0, 0);
+        dev_->SetIndices(NULL);
     }
     g_prof[kPfDraw] += Ticks() - t5;
     if (rt_) rt_->edram_dirty = true;
@@ -3060,6 +3219,8 @@ void XenosBackend::Present(const Surface& front) {
     frames_++;
     if (g_video_mode != mode_now_) ApplyVideoMode(g_video_mode);
     if (frames_ % 300 == 0) EvictTextures();
+    if (!gpu_free_.empty()) FreeGpuGeometry(false);  // MC3 rodada 13
+    if (frames_ % 30 == 0) GuardGpuGeometry();
     // frame rate every 5 seconds: frames shown and draws per frame
     static int64_t since = host::NowNs();
     static uint32_t frames_then = 0, draws_then = 0;
@@ -3089,6 +3250,15 @@ void XenosBackend::Present(const Surface& front) {
         LOGI("gpu: geometry cache %u hits, %u changed, %u stored; vertices %u hits, %u misses, %u none; %u MB, indices %.2f ms per frame",
              gc_hit_, gc_miss_, gc_store_, vc_hit_, vc_miss_, vc_none_, unsigned(vcache_bytes_ >> 20), double(g_asm_indices) * per);
         gc_hit_ = gc_miss_ = gc_store_ = 0;
+        // MC3 rodada 13
+        LOGI("gpu: per frame, %.0f draws from buffers of the GPU and %.0f copied into the command buffer (%.0f KB); %u buffers "
+             "made, %u failed, %u MB in use, %u waiting for the GPU, %.0f KB a frame over the budget; host %u MB free%s, %u "
+             "times all let go",
+             f ? double(gpu_draws_) / f : 0.0, f ? double(up_draws_) / f : 0.0, f ? double(up_bytes_) / f / 1024 : 0.0, gpu_made_,
+             gpu_failed_, unsigned(gpu_bytes_ >> 20), unsigned(gpu_free_.size()), f ? double(gpu_skip_bytes_) / f / 1024 : 0.0, gpu_free_mb_,
+             gpu_low_mem_ ? " (no new buffers)" : "", gpu_drops_);
+        gpu_draws_ = up_draws_ = gpu_made_ = gpu_failed_ = 0;
+        up_bytes_ = gpu_skip_bytes_ = 0;
         LOGI("gpu: depth (MC3 2026-11-13): %u saved, %u put back, %u copies; visibility reports %u written, %u waiting, %u queries",
              depth_saves_, depth_restores_, depth_copies_, reports_done_, unsigned(reports_.size()), queries_made_);
         depth_saves_ = depth_restores_ = depth_copies_ = reports_done_ = 0;

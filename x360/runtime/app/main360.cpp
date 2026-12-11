@@ -44,6 +44,8 @@ bool Widescreen() {
 
 }  // namespace app
 
+extern volatile long g_mc3_phys_depth;      // game/mc3_physics.cpp (MC3 rodada 13)
+extern volatile uint32_t g_mc3_phys_thread;
 namespace {
 
 // bring-up: where each guest thread is, every 5 s
@@ -79,6 +81,9 @@ struct Sampler {
     // function on the call chain (inclusive): a small function called from many places shows as one line, not spread
     // over its call sites ("pfunc:" and "pincl:" in the log, every 10 s, for the threads that ran guest code)
     std::map<uint64_t, uint32_t> fhits, ihits;
+    // MC3 rodada 13 (2026-12-10): by function, only the samples inside the physics (game/mc3_physics.cpp), and how many
+    std::map<uint64_t, uint32_t> phits;
+    std::map<uint32_t, uint32_t> ptotals;
     std::vector<kernel::ThreadRef> threads;
     int64_t next_list, next_log;
     Sampler() : next_list(0), next_log(0), hprof_read(0) {}
@@ -150,7 +155,15 @@ struct Sampler {
             totals[threads[i]->id]++;
             if (ra) {
                 const uint64_t tid = uint64_t(threads[i]->id) << 32;
-                fhits[tid | CalleeOf(ra)]++;
+                // MC3 rodada 13: a function reached through a pointer (a virtual one) has no callee at its return
+                // address; the thread's last indirect call names it (approximate: one that returned since can show)
+                uint32_t fn = CalleeOf(ra);
+                if (!fn && c->last_icall >= kCodeLo && c->last_icall < kCodeHi) fn = c->last_icall;
+                fhits[tid | fn]++;
+                if (g_mc3_phys_depth > 0 && g_mc3_phys_thread == threads[i]->id) {
+                    phits[tid | fn]++;
+                    ptotals[threads[i]->id]++;
+                }
                 // the chain: return addresses up the stack, each function counted once a sample
                 uint32_t seen[32], n = 0;
                 for (uint32_t k = 0; k < 512 && n < 32; k++) {
@@ -200,6 +213,24 @@ struct Sampler {
                         fl += b;
                     }
                     if (!fl.empty()) LOGI("%s: thread %X, %u samples (per mille):%s", pass ? "pincl" : "pfunc", t->first, t->second, fl.c_str());
+                }
+                // MC3 rodada 13: the physics alone, per mille of its own samples
+                std::map<uint32_t, uint32_t>::iterator pt = ptotals.find(t->first);
+                if (pt != ptotals.end() && pt->second) {
+                    std::vector<std::pair<uint32_t, uint32_t> > ft;
+                    for (std::map<uint64_t, uint32_t>::iterator h = phits.lower_bound(uint64_t(t->first) << 32);
+                         h != phits.end() && uint32_t(h->first >> 32) == t->first; ++h)
+                        ft.push_back(std::make_pair(h->second, uint32_t(h->first)));
+                    std::sort(ft.rbegin(), ft.rend());
+                    std::string fl;
+                    for (size_t k = 0; k < ft.size() && k < 60; k++) {
+                        if (ft[k].first * 1000 < pt->second * 3) break;  // under 0.3%
+                        char b[32];
+                        _snprintf(b, sizeof(b), " %08X:%u", ft[k].second, ft[k].first * 1000 / pt->second);
+                        fl += b;
+                    }
+                    LOGI("pphys: thread %X, %u of its %u samples in the physics (per mille of those):%s", t->first, pt->second,
+                         t->second, fl.c_str());
                 }
             }
             // MC3: per thread, esp, last indirect call and the first code addresses on its stack (a call chain guess)
@@ -251,6 +282,8 @@ struct Sampler {
         totals.clear();
         fhits.clear();
         ihits.clear();
+        phits.clear();
+        ptotals.clear();
         next_log = now + 10000000000ll;
     }
 };

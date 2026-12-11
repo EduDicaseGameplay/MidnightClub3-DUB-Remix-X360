@@ -20,6 +20,9 @@ It's not an emulator and it's not backward compatibility. The game's x86 code is
 - The music decoder (WMA) is lighter: its heaviest parts now run as native code, with the same result as the original. On the console each block of music costs about half of what it did, so menus, the garage and song changes stutter much less.
 - Races are smoother: the game's other threads no longer wait behind the sound mixer to run, which held the main thread back whenever many cars were close, like at the start. On my console that gave about 20% more fps in races.
 - No more freeze right before the finish line. It was the song change: the music decoder kept decoding packets that were thrown away right after.
+- Streets with many cars got lighter: recording the draw commands is cheaper, and geometry that repeats is drawn straight from GPU buffers. Those buffers respect the console's free memory: they stop growing when it gets short and are let go if it gets critical.
+- The three heaviest routines of the car physics (box against triangle and segment against triangle collision, and composing transforms) run as native code, with the same results as the original, checked call by call.
+- A traffic horn could keep playing nonstop until the menus. Now a sound the game leaves in a released channel stays silent, as on the original console.
 - Deleting a profile and creating another with the same name works again.
 - The speed blur is softer by default (0.3 in `desfoque.txt`; 1 is the original, 0 turns it off).
 - Performance on a real console is in the table below.

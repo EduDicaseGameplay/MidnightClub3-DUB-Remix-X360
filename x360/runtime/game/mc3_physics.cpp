@@ -151,14 +151,31 @@ static void HistReport() {
         g_settle_calls = 0;
     }
 }
+// MC3 rodada 13 (2026-12-10): the profiler's "pphys:" lines, the samples taken while the title's thread is inside the
+// physics: the simulator, a car's step and the vehicle manager, from the frame's own pass and the extra steps
+volatile long g_mc3_phys_depth = 0;
+volatile uint32_t g_mc3_phys_thread = 0;
+namespace {
+struct PhysDepth {
+    PhysDepth() {
+        if (!g_mc3_phys_depth++) {
+            kernel::Thread* me = kernel::Current();
+            g_mc3_phys_thread = me ? me->id : 0;
+        }
+    }
+    ~PhysDepth() { g_mc3_phys_depth--; }
+};
+}  // namespace
 X86_EXTERN_FUNC(__imp__sub_0029D210);
 X86_FUNC(sub_0029D210) {
+    PhysDepth depth;
     g_h_sim.Add(R32(ctx.esp));
     FixedStep f(R32(ctx.esp));
     __imp__sub_0029D210(ctx, base);
 }
 X86_EXTERN_FUNC(__imp__sub_000FF320);
 X86_FUNC(sub_000FF320) {
+    PhysDepth depth;
     g_h_car.Add(R32(ctx.esp));
     FixedStep f(R32(ctx.esp));
     __imp__sub_000FF320(ctx, base);
@@ -228,6 +245,7 @@ static void LeaveSub() {
     g_in_sub = false;
 }
 X86_FUNC(sub_002BDEC0) {
+    PhysDepth depth;
     const uint32_t ret = R32(ctx.esp);
     g_h_vm.Add(ret);
     HistReport();

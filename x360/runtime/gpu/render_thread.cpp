@@ -129,6 +129,16 @@ struct Bytes {
         }
         uint8_t* r = p + n;
         n += k;
+        // MC3 (2026-12-08): the 128 byte lines that start inside the new bytes are established zeroed in the cache
+        // (dcbz128) instead of read from memory before being overwritten: a batch's bytes (~64 KB, reused from free_)
+        // are cold again by the next use. Xenia count (rodada 11 build, 830 draws): 3850 state sends of 206 KB a frame
+        // into these bytes; console: ~1500 cycles a send, 10x the compare. Only lines from r on (the bytes before r are
+        // written already) and wholly inside the allocation. With g_perf_opt (game:\ab_test.txt).
+        if (g_perf_opt) {
+            uintptr_t line = (reinterpret_cast<uintptr_t>(r) + 127) & ~uintptr_t(127);
+            const uintptr_t end = reinterpret_cast<uintptr_t>(p + n), alloc = reinterpret_cast<uintptr_t>(p + cap);
+            for (; line < end && line + 128 <= alloc; line += 128) __dcbz128(0, reinterpret_cast<void*>(line));
+        }
         return r;
     }
 };
@@ -203,6 +213,8 @@ public:
         memset(recent_headers_, 0, sizeof(recent_headers_));
         memset(recent_uses_, 0, sizeof(recent_uses_));
         memset(slots_, 0, sizeof(slots_));
+        map_finds_ = recent_finds_ = 0;
+        deltas_ = sends_ = send_bytes_ = 0;
         check_copies_ = check_bad_copies_ = check_uses_ = check_bad_uses_ = 0;
         // the ranges cut at the 64 byte pieces of State: what a marked piece sends
         seg_first_.assign(State::kDirtyWords * 32 + 1, 0);
@@ -383,6 +395,12 @@ public:
                  double(record_tb_) * per, double(state_tb_) * per, kDirtyMarks ? "marked" : "scan", double(ranges_tb_) * per,
                  double(warm_tb_) * per, double(headers_tb_) * per, double(marked_) / frames_, double(wait_tb_) * per,
                  missed_, missed_bytes_, merged_);
+            LOGI("render thread: per frame, bindings that changed looked up %.1f times in the maps and %.1f in the recent tables",
+                 double(map_finds_) / frames_, double(recent_finds_) / frames_);
+            LOGI("render thread: per frame, %.0f state comparisons, %.0f sends of %.0f bytes", double(deltas_) / frames_,
+                 double(sends_) / frames_, double(send_bytes_) / frames_);
+            map_finds_ = recent_finds_ = 0;
+            deltas_ = sends_ = send_bytes_ = 0;
             if (RtCheck())
                 LOGI("render thread: check (rtcheck.txt): %u header copies, %u not the header; %u busy questions, %u differ",
                      check_copies_, check_bad_copies_, check_uses_, check_bad_uses_);
@@ -519,6 +537,40 @@ private:
         uint64_t use_id;  // the batch of the last draw, not yet in *use (FlushUse)
         bool held;        // at, made and bytes are this binding's
     };
+    // MC3 (2026-12-07): a binding that changed finds its map elements through the recent tables first, as Header and Use
+    // do: an unordered_map lookup walks nodes spread over the heap (cache misses on the console), and the race sets textures
+    // often (2500 SetTexture for ~950 draws a frame, console log of the rodada 10; the log line below counts the lookups). The maps never erase, so a
+    // pointer kept in a table is the same element the lookup would give. With g_perf_opt (game:\ab_test.txt).
+    HeaderCopy* CopyOf(uint32_t header) {
+        if (!g_perf_opt) {
+            map_finds_++;
+            return &headers_[header];
+        }
+        RecentHeader& r = recent_headers_[Slot(header)];
+        if (r.key == header && r.value) {
+            recent_finds_++;
+            return r.value;
+        }
+        map_finds_++;
+        r.key = header;
+        r.value = &headers_[header];
+        return r.value;
+    }
+    uint64_t* UseOf(uint32_t header) {
+        if (!g_perf_opt) {
+            map_finds_++;
+            return &last_use_[header];
+        }
+        RecentUse& r = recent_uses_[Slot(header)];
+        if (r.key == header && r.value) {
+            recent_finds_++;
+            return r.value;
+        }
+        map_finds_++;
+        r.key = header;
+        r.value = &last_use_[header];
+        return r.value;
+    }
     uint32_t HeaderAt(int slot, uint32_t header) {
         if (!header || !ring_) return header;
         BindSlot& b = slots_[slot];
@@ -528,7 +580,7 @@ private:
                 b.use = NULL;
             }
             b.header = header;
-            b.copy = &headers_[header];
+            b.copy = CopyOf(header);
             b.held = false;
         }
         if (!g_perf_opt) {
@@ -581,6 +633,11 @@ private:
             memcpy(now + 3, p + 12, 8);
         }
     }
+    static void Prefetch(uint32_t header) {
+        const uint8_t* p = static_cast<const uint8_t*>(kernel::HostPtr(header));
+        __dcbt(0, p);
+        __dcbt(kHeaderBytes - 1, p);
+    }
     static bool Differ(const uint32_t* a, const uint32_t* b) {
         return ((a[0] ^ b[0]) | (a[1] ^ b[1]) | (a[2] ^ b[2]) | (a[3] ^ b[3]) | (a[4] ^ b[4])) != 0;
     }
@@ -601,6 +658,7 @@ private:
 
     // a field of the render thread's State, when it differs from what was sent
     void Delta(const void* field, const void* value, size_t n) {
+        deltas_++;
         uint8_t* sent = reinterpret_cast<uint8_t*>(&sent_) + At(sent_, field);
         // everything in State goes in 4 byte words
         const uint32_t* x = reinterpret_cast<const uint32_t*>(sent);
@@ -612,10 +670,25 @@ private:
 
     // a field that differs from what was sent
     void Send(uint8_t* sent, const void* value, size_t n) {
-        memcpy(sent, value, n);
+        sends_++;
+        send_bytes_ += uint32_t(n);
         uint8_t* o = cur_->bytes.grow(8 + n);
         reinterpret_cast<uint32_t*>(o)[0] = uint32_t(sent - reinterpret_cast<const uint8_t*>(&sent_));
         reinterpret_cast<uint32_t*>(o)[1] = uint32_t(n);
+        // MC3 (2026-12-08): State's fields are 4 byte words (Delta compares them so): each word loaded once and stored
+        // to both places, instead of two CRT memcpy calls for ~54 bytes. With g_perf_opt (game:\ab_test.txt).
+        if (g_perf_opt && !(n & 3)) {
+            const uint32_t* v = static_cast<const uint32_t*>(value);
+            uint32_t* s = reinterpret_cast<uint32_t*>(sent);
+            uint32_t* d = reinterpret_cast<uint32_t*>(o + 8);
+            for (size_t i = 0; i < n / 4; i++) {
+                const uint32_t w = v[i];
+                s[i] = w;
+                d[i] = w;
+            }
+            return;
+        }
+        memcpy(sent, value, n);
         memcpy(o + 8, value, n);
     }
 
@@ -650,6 +723,19 @@ private:
     void SendState(const State& s) {
         const uint8_t* now = reinterpret_cast<const uint8_t*>(&s);
         t_state0_ = tm_ ? Tb() : 0;
+        // MC3 (2026-12-07): the bound resources' guest headers, asked for before the marked pieces so that their cache
+        // misses overlap that work instead of stalling HeaderAt one after another. Console log of the rodada 9 (heavy
+        // race, ~1440 draws): "headers and shaders" 3.4 ms a frame, the same with the held copies (g_perf_opt) as without:
+        // what is left is reading the headers, scattered in guest memory. dcbt does not fault and changes no data. A
+        // header (12 or 20 bytes) can straddle a 128 byte line: its last byte too. With g_perf_opt (game:\ab_test.txt).
+        if (g_perf_opt) {
+            for (size_t i = 0; i < 4; i++)
+                if (s.textures[i]) Prefetch(s.textures[i]);
+            for (size_t i = 0; i < 4; i++)
+                if (s.palettes[i]) Prefetch(s.palettes[i]);
+            for (size_t i = 0; i < 16; i++)
+                if (s.streams[i].vb) Prefetch(s.streams[i].vb);
+        }
         int32_t new_vs = -1, new_ps = -1;
         size_t first = cur_->bytes.size();
         // another State than the last one (the self tests' own): its marks say nothing about what was sent
@@ -767,7 +853,7 @@ private:
                 b.copy = NULL;
                 b.held = false;
             }
-            b.use = &last_use_[header];
+            b.use = UseOf(header);
         }
         if (g_perf_opt) {
             b.use_id = cur_->id;  // into last_use_ when the binding changes or Busy/WaitResource ask (FlushUses)
@@ -927,6 +1013,7 @@ private:
     static uint32_t Slot(uint32_t header) { return ((header >> 2) * 2654435761u) >> 22; }
     RecentHeader recent_headers_[kRecent];
     RecentUse recent_uses_[kRecent];
+    uint32_t map_finds_, recent_finds_;  // CopyOf/UseOf, for the 5 s log
     BindSlot slots_[kSlots];
     std::vector<Range> segs_;          // the ranges cut at 64 byte pieces of State
     std::vector<uint32_t> seg_first_;  // a piece's first entry in segs_
@@ -958,6 +1045,7 @@ private:
     bool targets_read_;        // rt_out_ and zs_out_ are this frame's
     uint32_t rt_in_, zs_in_, rt_out_, zs_out_;
     uint32_t marked_, missed_, missed_bytes_, merged_;
+    uint32_t deltas_, sends_, send_bytes_;  // Delta calls, Send calls and their bytes, for the 5 s log
     bool tm_;               // MC3 (2026-11-14): this command is timed
     int tm_scale_;          // and counts that many times
     uint32_t draw_n_;
