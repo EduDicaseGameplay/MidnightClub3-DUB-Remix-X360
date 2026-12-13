@@ -6,6 +6,16 @@ It's not an emulator and it's not backward compatibility. The game's x86 code is
 
 **No game here.** This repository has no game files, no prebuilt XEX and no SDK. You need your own copy of the game, and you have to install the tools yourself. The generated code and the XEX contain the game's code, so please don't share them.
 
+## What's new in this version
+
+The smoothest version so far, especially when you're right behind or next to the race opponents:
+
+- The sound mixer is lighter: engine, traffic and effect sounds (mono) are mixed with whole-number and vector math, four samples at a time. Near the opponents, where 30 to 50 sounds play at once, the mixer now holds the sound lock about a third as long.
+- The game no longer waits behind the sound: the mixer hands the lock straight to the game between one sound and the next, so the game waits 6 to 20 milliseconds every 5 seconds instead of 100 to 350.
+- Clearing memory is faster: the game clears structures and tables (car collision among them) in more than 650 places. That used to be done one word at a time; now it is a single direct clear.
+
+All three were checked against the original code (sound block by block and every memory clear word by word) with no differences.
+
 ## Where it stands
 
 - Boots to the menus, career, free roam and races. Music, engine sounds, the HUD, the minimap, the speed blur and the headlights on the road all work.
@@ -53,24 +63,28 @@ The game was made for 30 fps on the original Xbox. Here the CPU is the limit: th
 - **Git**. CMake uses it to download Zydis and toml++.
 - **Python 3**. No extra packages.
 
-## Building
+## Building your own XEX, step by step
 
-1. Copy your `default.xbe` to `pc-recomp\assets\default.xbe`.
+1. Install everything in the list above, in that order (VS 2010, then the XDK, then the VS 2022 Build Tools, Git and Python). Open a new command prompt and check that `echo %XEDK%` shows the SDK folder.
 
-2. Build the PC tools (the XBE analyzer and the recompiler). Run `tools_build.bat`, or open the **x64 Native Tools Command Prompt for VS 2022** in the project folder and run:
+2. Get this project: `git clone https://github.com/EduDicaseGameplay/MidnightClub3-DUB-Remix-X360.git`, or download the ZIP from the green **Code** button and extract it. Use a short path without special characters, like `C:\mc3`.
+
+3. Copy your `default.xbe` to `pc-recomp\assets\default.xbe`.
+
+4. Build the PC tools (the XBE analyzer and the recompiler). Run `tools_build.bat`, or open the **x64 Native Tools Command Prompt for VS 2022** in the project folder and run:
 
    ```
    cmake -S x360/tools -B x360/tools/build -G Ninja -DCMAKE_BUILD_TYPE=Release
    cmake --build x360/tools/build
    ```
 
-3. Compile the runtime (the kernel, Direct3D, audio and the game's fixes) for the 360:
+5. Compile the runtime (the kernel, Direct3D, audio and the game's fixes) for the 360:
 
    ```
    powershell -ExecutionPolicy Bypass -File x360\build_runtime.ps1
    ```
 
-4. Translate the game, compile it and link the XEX:
+6. Translate the game, compile it and link the XEX:
 
    ```
    python build_all.py
@@ -78,7 +92,9 @@ The game was made for 30 fps on the original Xbox. Here the CPU is the limit: th
 
    This creates `pc-recomp\generated` from your XBE, compiles it into `x360\build\gen` and links `x360\build\default.xex`. If the VS 2010 compiler hits an internal error on some function, or the linker fails on a file during link-time optimization, the script sets it aside and tries again. On my PC the whole build takes about 15 minutes, most of it in the link.
 
-   To link again after changing only the runtime, run `x360\build_runtime.ps1` and then `x360\build_xex.ps1`.
+   To link again after changing only the runtime, run `x360\build_runtime.ps1` and then `x360\build_xex.ps1`. If you change `x360\runtime\cpu\x86_ops.h`, also run `x360\build_gen.ps1` before `build_xex.ps1`, because that file goes into all of the translated code.
+
+7. Your XEX is `x360\build\default.xex`. Install it as described below.
 
 ## Installing on the console
 
@@ -111,7 +127,7 @@ Files in the game folder, next to `default.xex`:
 |---|---|
 | `trafego.txt` | Two numbers from 0.2 to 1.0: traffic and pedestrian density. `1.0 1.0` is the original game, `0.7 0.7` is the default, lower numbers mean emptier streets |
 | `lod.txt` | One number from 0.4 to 1.0: how far away models switch to their detailed versions and city props are drawn. `1.0` is the original, `0.75` is the default |
-| `desfoque.txt` | One number from 0 to 1: the strength of the speed blur. `1` is the original game, `0.6` is the default, `0` turns it off |
+| `desfoque.txt` | One number from 0 to 1: the strength of the speed blur. `1` is the original game, `0.3` is the default, `0` turns it off |
 | `passo.txt` | One number from 0.034 to 0.134: how much time, in seconds, one frame can move the race forward. `0.1` is the default. Lower makes the car easier to control at a low frame rate, but the race runs a bit slower than real time |
 | `subpasso.txt` | One number from 0.034 to 0.067: the largest physics step, in seconds. `0.0333` (1/30) is the default. Larger gives a little more fps, but at `0.067` the cars shake again when stopped |
 | `aspect43.txt` | Empty file: tells the game the TV is 4:3 |

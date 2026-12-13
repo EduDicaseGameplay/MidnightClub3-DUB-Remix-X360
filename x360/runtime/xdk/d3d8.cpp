@@ -129,6 +129,7 @@ bool g_opt = true;
 }  // namespace d3d
 // MC3 (2026-11-30): the same switch for the host versions of the game's own routines (game/mc3_crt.cpp)
 bool g_perf_opt = true;
+extern bool g_stos_check;  // cpu/dispatch.cpp, MC3 rodada 15
 namespace d3d {
 namespace {
 void SetOpt(bool on) {
@@ -914,6 +915,8 @@ static void AbTick() {
     const int64_t now = host::NowNs();
     if (mode < 0) {
         mode = GetFileAttributesA("game:\\ab_test.txt") != DWORD(-1) ? 1 : 0;
+        g_stos_check = GetFileAttributesA("game:\\stoscheck.txt") != DWORD(-1);  // MC3 rodada 15 (cpu/x86_ops.h)
+        if (g_stos_check) LOGW("stos check: on (game:\\stoscheck.txt)");
         if (GetFileAttributesA("game:\\otim_off.txt") != DWORD(-1)) SetOpt(false);
         LOGI("ab: draw path optimizations %s%s", g_opt ? "on" : "off",
              mode ? ", switched every 10 s (game:\\ab_test.txt)" : "");

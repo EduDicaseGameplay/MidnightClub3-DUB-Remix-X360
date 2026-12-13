@@ -557,6 +557,15 @@ inline void x86_rep_movs(X86Context& ctx, uint8_t* base, uint32_t w) {
     ctx.ecx = 0;
 }
 
+// MC3 rodada 15 (2026-12-13): rep stosd/stosw (652 + 8 places in the game: memsets of structs and of the collision
+// bitsets, 0x238B20 alone 3.7% of the physics on the console) went word by word below, storing ctx.edi back each
+// word and loading it again the next (a load-hit-store on the Xenon, ~40 cycles a word). Forward, inside the guest
+// window: a value whose bytes are all equal (0 nearly always) is a memset, any other the word in the guest's byte
+// order stored from a local. Same bytes, same edi and ecx after. With g_perf_opt (game:\ab_test.txt);
+// game:\stoscheck.txt reads every word back against the old path's value (x86_stos_check, cpu/dispatch.cpp).
+extern bool g_perf_opt;
+void x86_stos_check(uint8_t* base, uint32_t at, uint32_t n, uint32_t w, uint32_t v);
+extern bool g_stos_check;
 inline void x86_rep_stos(X86Context& ctx, uint8_t* base, uint32_t w) {
     uint32_t n = ctx.ecx;
     if (!n) return;
@@ -565,6 +574,26 @@ inline void x86_rep_stos(X86Context& ctx, uint8_t* base, uint32_t w) {
         ctx.edi += n;
         ctx.ecx = 0;
         return;
+    }
+    if (g_perf_opt && !ctx.df && n < 0x10000000u) {
+        const uint32_t at = ctx.edi & X86_GUEST_MASK, bytes = n * w;
+        if (at + bytes <= X86_GUEST_MASK + 1u && at + bytes >= at) {
+            uint8_t* p = base + at;
+            const uint32_t v = w == 4 ? ctx.eax : (ctx.eax & 0xFFFFu) * 0x10001u;
+            if ((v & 0xFFu) * 0x01010101u == v) {
+                memset(p, int(v & 0xFFu), bytes);
+            } else if (w == 4) {
+                const uint32_t le = _byteswap_ulong(v);
+                for (uint32_t i = 0; i < n; i++) memcpy(p + i * 4, &le, 4);
+            } else {
+                const uint16_t le = _byteswap_ushort(uint16_t(v));
+                for (uint32_t i = 0; i < n; i++) memcpy(p + i * 2, &le, 2);
+            }
+            if (g_stos_check) x86_stos_check(base, at, n, w, w == 4 ? ctx.eax : (ctx.eax & 0xFFFFu));
+            ctx.edi += bytes;
+            ctx.ecx = 0;
+            return;
+        }
     }
     int32_t d = ctx.df ? -int32_t(w) : int32_t(w);
     uint32_t v = ctx.eax;

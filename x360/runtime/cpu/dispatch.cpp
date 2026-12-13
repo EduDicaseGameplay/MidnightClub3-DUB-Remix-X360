@@ -301,3 +301,21 @@ extern "C" void x86_watch_hit(X86Context& ctx, uint32_t func) {
          kernel::R32(ctx.esp + 8), kernel::R32(ctx.esp + 12));
     g_watch_addr = 0;
 }
+
+// MC3 rodada 15 (2026-12-13): game:\stoscheck.txt (set at boot by xdk/d3d8.cpp): every fast rep stos (cpu/x86_ops.h)
+// read back word by word as the old path's loads see them
+bool g_stos_check = false;
+void x86_stos_check(uint8_t* base, uint32_t at, uint32_t n, uint32_t w, uint32_t v) {
+    static uint32_t calls = 0, bad = 0;
+    static uint64_t words = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        const uint32_t got = w == 4 ? uint32_t(X86_MEM32(at + i * 4)) : uint32_t(uint16_t(X86_MEM16(at + i * 2)));
+        if (got != v) {
+            if (++bad <= 8) LOGE("stos check: rep stos%c at %08X word %u of %u is %08X, not %08X", w == 4 ? 'd' : 'w', at, i, n, got, v);
+            break;
+        }
+    }
+    words += n;
+    if ((++calls & 0x3FFFF) == 0)
+        LOGI("stos check: %u fast rep stos, %llu words, %u differ", calls, (unsigned long long)words, bad);
+}

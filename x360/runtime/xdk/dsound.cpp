@@ -199,12 +199,28 @@ std::recursive_mutex g_lock;
 // para nunca segurar g_lock esperando a vez (o mixer pararia).
 std::atomic<int64_t> g_ds_wait_ns(0), g_mix_hold_ns(0);
 std::atomic<int> g_ds_waiters(0);
+// MC3 rodada 14b (2026-12-13): times a waiter got g_lock from the mixer's hand over (MixYield)
+std::atomic<long> g_ds_grants(0);
 void PublishStreams();  // MC3 (2026-12-06): the streams' status as GetStatus reads it while g_lock is taken (below)
 struct DsLock {
     DsLock() {
         if (g_lock.try_lock()) return;
         int64_t t = host::NowNs();
         g_ds_waiters++;
+        // MC3 rodada 14b (2026-12-13): perto dos carros rivais (30 a 59 vozes) a espera abaixo perdia o g_lock seguidas
+        // vezes: soltava o g_lock para pegar a vez de volta e, quando voltava, o mixer ja estava na voz seguinte. Log do
+        // console de 2026-12-11 17:38: uma so chamada de IDirectSoundBuffer_SetMixBins levou 13 ms, GetVoiceProperties
+        // 1.3 ms, e o som custou 3.8 a 5.2 ms por quadro a thread do jogo (1.3 longe deles). Com g_perf_opt a thread fica
+        // com a vez e espera o g_lock, que o mixer passa a ela entre uma voz e outra (MixYield). Sem risco de travar: quem
+        // segura o g_lock e o mixer (nao usa a vez), a thread "dsound" do runtime (nao usa a vez com ele) ou uma thread com
+        // a vez, e nenhuma delas espera a vez segurando o g_lock (a espera de baixo solta o g_lock antes).
+        if (g_perf_opt) {
+            g_lock.lock();
+            g_ds_grants++;
+            g_ds_waiters--;
+            if (GuestHeld()) g_ds_wait_ns += host::NowNs() - t;
+            return;
+        }
         for (;;) {
             {
                 GuestUnlock unlocked;
@@ -770,8 +786,16 @@ std::map<uint32_t, Voice>::iterator MixYield(std::map<uint32_t, Voice>::iterator
     if (!g_ds_waiters.load()) return ++it;
     uint32_t key = it->first;
     PublishStreams();
+    const long grants = g_ds_grants.load();
     g_lock.unlock();
-    SwitchToThread();
+    if (g_perf_opt) {
+        // MC3 rodada 14b: the waiter blocked in DsLock takes g_lock now; wait until it has (at most 1 ms) so that this
+        // thread does not take it back first
+        const int64_t t0 = host::NowNs();
+        while (g_ds_waiters.load() && g_ds_grants.load() == grants && host::NowNs() - t0 < 1000000) YieldProcessor();
+    } else {
+        SwitchToThread();
+    }
     g_lock.lock();
     return g_voices.upper_bound(key);
 }
@@ -907,6 +931,236 @@ void LogUntouchedLoops() {
     }
 }
 
+// MC3 (2026-12-13): a one-channel buffer voice (engines, traffic, effects) mixed without a load-hit-store a sample.
+// Relato do Eduardo e de dois testadores: perto dos carros da corrida o jogo fica lento, longe deles nao. Console,
+// logs\console\mc3_360_20261211_1738_rodada13b.log: perto deles tocam 30 a 59 vozes (os motores, ADPCM mono) contra 3 a
+// 7 longe; o mixer segurava g_lock 1.3 a 2.5 s de cada 5 s (300 ms longe) e as threads do jogo esperavam o g_lock ate
+// 350 ms a cada 5 s. A cada amostra o laco de cima converte v.pos (double) em inteiro e a fracao em float, e grava e
+// relê campos da voz: no Xenon cada conversao entre inteiro e ponto flutuante passa pela memoria (dezenas de ciclos).
+// Aqui a posicao e ponto fixo 32.32, a interpolacao e inteira (fracao de 14 bits), e as amostras de um bloco viram
+// float de 4 em 4 no VMX ja no fim, quando as gravacoes ja sairam da fila. Mesmos dados, mesma ordem de passos do
+// envelope, mesmo laco e fim de regiao; o som difere so no arredondamento (a interpolacao em 14 bits em vez de float).
+// Com g_perf_opt; game:\mixcheck.txt mistura cada voz dos dois jeitos e compara (linha "dsound: mono fast check").
+static const uint32_t kFastMax = 1024;
+__declspec(align(16)) static int32_t s_fast_ib[kFastMax + 4];
+__declspec(align(16)) static float s_fast_gb[kFastMax + 4];
+__declspec(align(16)) static float s_fast_acc[kFastMax * 2 + 8];
+__declspec(align(16)) static float s_fast_vacc[kFastMax * 2 + 8];
+__declspec(align(16)) static const uint32_t s_fast_sign[4] = {0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u};
+static bool s_fast_used = false;
+
+bool MixCheck() {
+    static const bool on = GetFileAttributesA("game:\\mixcheck.txt") != DWORD(-1);
+    return on;
+}
+
+// returns false (nothing touched) when the voice is not one for this path; else mixes it into acc and leaves in done
+// the frames it ran (as i in the loop of Render), with off, vpk, step and gain as that loop leaves them
+bool MixMonoFast(Voice& v, uint32_t base, uint32_t frames, float* acc, const float g[2][2], double pitch, bool idle,
+                 double& step, float& gain, bool& off, float& vpk, uint32_t& done) {
+    if (v.stream || v.channels != 1 || !v.data || frames > kFastMax) return false;
+    const bool adpcm = v.tag == 0x69, u8 = !adpcm && v.bits == 8;
+    const bool looping = v.looping;
+    const uint32_t start = looping ? FramesOf(v, v.loop_start) : 0;
+    const uint32_t end = FramesOf(v, looping ? v.loop_start + v.loop_len : v.play_len);
+    const uint8_t* p = static_cast<const uint8_t*>(HostPtr(base));
+    const uint32_t align = v.align;
+    int64_t blk[2] = {v.adpcm_block[0], v.adpcm_block[1]};
+    int lru = v.adpcm_lru;
+    const double kOne = 4294967296.0;
+    uint64_t P = uint64_t(v.pos * kOne), S = uint64_t(step * kOne);
+    const uint64_t start_fx = uint64_t(start) << 32, span_fx = uint64_t(end - start) << 32;
+    float gcur = gain;
+    uint32_t i = 0;
+    bool stopped = false;
+#define MC3_FETCH(F, OUT)                                                                                          \
+    do {                                                                                                           \
+        const uint32_t ff_ = (F);                                                                                  \
+        if (adpcm) {                                                                                               \
+            const int64_t at_ = int64_t(base) + int64_t(ff_ >> 6) * 36;                                            \
+            int slot_;                                                                                             \
+            if (at_ == blk[0]) slot_ = 0;                                                                          \
+            else if (at_ == blk[1]) slot_ = 1;                                                                     \
+            else {                                                                                                 \
+                slot_ = lru == 0 ? 1 : 0;                                                                          \
+                DecodeBlock(static_cast<const uint8_t*>(HostPtr(uint32_t(at_))), 1, v.adpcm_decoded[slot_]);       \
+                blk[slot_] = at_;                                                                                  \
+            }                                                                                                      \
+            lru = slot_;                                                                                           \
+            OUT = v.adpcm_decoded[slot_][ff_ & 63];                                                                \
+        } else if (u8) {                                                                                           \
+            OUT = (int(p[ff_ * align]) - 128) * 256;                                                               \
+        } else {                                                                                                   \
+            const uint8_t* q_ = p + ff_ * align;                                                                   \
+            OUT = int16_t(q_[0] | q_[1] << 8);                                                                     \
+        }                                                                                                          \
+    } while (0)
+    while (i < frames && !stopped) {
+        uint32_t n = frames - i;
+        if (!idle) {
+            if (v.mod.sample == 0) {
+                off = !v.mod.Step();
+                step = 48000.0 / audio::kRate * v.voice3d.PitchRatio(pitch + v.mod.pitch);
+                gain = v.mod.gain;
+                S = uint64_t(step * kOne);
+                gcur = gain;
+            }
+            if (off) {
+                v.mod.sample = (v.mod.sample + 1) % audio::kFrameSamples;
+                break;
+            }
+            n = std::min<uint32_t>(n, audio::kFrameSamples - v.mod.sample);
+        }
+        uint32_t k = 0;
+        for (; k < n; k++) {
+            uint32_t f = uint32_t(P >> 32);
+            if (f >= end) {
+                if (!looping || end <= start) {
+                    stopped = true;
+                    break;
+                }
+                P = start_fx + (P - start_fx) % span_fx;
+                f = uint32_t(P >> 32);
+            }
+            const uint32_t next = f + 1 < end ? f + 1 : looping ? start : f;
+            int sa, sb;
+            MC3_FETCH(f, sa);
+            MC3_FETCH(next, sb);
+            const int fr = int(uint32_t(P) >> 18);  // 14 bits of the fraction
+            s_fast_ib[i + k] = sa * 16384 + (sb - sa) * fr;
+            s_fast_gb[i + k] = gcur;
+            P += S;
+        }
+        if (!idle) v.mod.sample = (v.mod.sample + k + (stopped ? 1 : 0)) % audio::kFrameSamples;
+        i += k;
+    }
+#undef MC3_FETCH
+    v.adpcm_block[0] = blk[0];
+    v.adpcm_block[1] = blk[1];
+    v.adpcm_lru = lru;
+    if (stopped) {
+        v.playing = false;
+        v.pos = 0;
+    } else {
+        v.pos = double(P) / kOne;
+    }
+    done = i;
+    // to float and into the mix, four frames at a time (the gains of a one-channel voice: both of its rows)
+    const uint32_t padded = (i + 3) & ~3u;
+    for (uint32_t k = i; k < padded; k++) {
+        s_fast_ib[k] = 0;
+        s_fast_gb[k] = 0.0f;
+    }
+    __declspec(align(16)) float consts[4] = {1.0f / (32768.0f * 16384.0f), g[0][0] + g[1][0], g[0][1] + g[1][1], 0.0f};
+    const __vector4 c = __lvx(consts, 0);
+    const __vector4 scale = __vspltw(c, 0), gl = __vspltw(c, 1), gr = __vspltw(c, 2), sign = __lvx(s_fast_sign, 0);
+    __vector4 pk = __vzero();
+    for (uint32_t j = 0; j < padded; j += 4) {
+        const __vector4 x = __vmulfp(__vmulfp(__vcfsx(__lvx(s_fast_ib, j * 4), 0), scale), __lvx(s_fast_gb, j * 4));
+        const __vector4 l = __vmulfp(x, gl), r = __vmulfp(x, gr);
+        __stvx(__vaddfp(__lvx(acc, j * 8), __vmrghw(l, r)), acc, j * 8);
+        __stvx(__vaddfp(__lvx(acc, j * 8 + 16), __vmrglw(l, r)), acc, j * 8 + 16);
+        pk = __vmaxfp(pk, __vmaxfp(__vandc(l, sign), __vandc(r, sign)));
+    }
+    __declspec(align(16)) float pkv[4];
+    __stvx(pk, pkv, 0);
+    vpk = std::max(std::max(pkv[0], pkv[1]), std::max(pkv[2], pkv[3]));
+    return true;
+}
+
+// the loop every voice ran before 2026-12-13, and still runs for the ones MixMonoFast does not take
+void MixVoiceLoop(Voice& v, uint32_t base, uint32_t frames, float* out, const float g[2][2], double pitch, bool idle,
+                  double& step, float& gain, bool& off, float& vpk, uint32_t& i, bool mono, int dump_group) {
+    for (; i < frames; i++) {
+        if (!idle) {
+            if (v.mod.sample == 0) {
+                off = !v.mod.Step();
+                step = 48000.0 / audio::kRate * v.voice3d.PitchRatio(pitch + v.mod.pitch);
+                gain = v.mod.gain;
+            }
+            v.mod.sample = (v.mod.sample + 1) % audio::kFrameSamples;
+            if (off) break;
+        }
+        uint32_t f = uint32_t(v.pos);
+        float a, b, a1, b1;  // this frame and the next, interpolated between
+        if (v.stream) {
+            while (!v.packets.empty() && f >= FramesOf(v, v.packets.front().size)) {
+                Packet pk = v.packets.front();
+                v.packets.pop_front();
+                pk.used = pk.size;
+                Complete(v, pk, 0);
+                v.pos -= FramesOf(v, pk.size);
+                f = uint32_t(v.pos);
+            }
+            if (v.packets.empty()) {
+                v.pos = 0;
+                v.ResetAdpcm();
+                // a stopping stream out of data is done: its release cannot run on, and it must not wait for a
+                // refill as a stalled song does
+                if (v.ending || v.stopping) Deactivate(v);
+                else if (v.starved_at < 0) {
+                    v.starved_at = NowMs();
+                    static unsigned reported = 0;
+                    if (reported++ < 16) LOGW("dsound: stream %08X ran out of packets mid-wave, still PLAYING for its refill", v.obj);
+                }
+                break;
+            }
+            Packet& pk = v.packets.front();
+            a = Sample(v, pk.data, f, 0);
+            b = mono ? a : Sample(v, pk.data, f, 1);
+            if (f + 1 < FramesOf(v, pk.size)) {
+                a1 = Sample(v, pk.data, f + 1, 0);
+                b1 = mono ? a1 : Sample(v, pk.data, f + 1, 1);
+            } else if (v.packets.size() > 1) {
+                a1 = Sample(v, v.packets[1].data, 0, 0);
+                b1 = mono ? a1 : Sample(v, v.packets[1].data, 0, 1);
+            } else {
+                a1 = a;
+                b1 = b;
+            }
+        } else {
+            uint32_t start = v.looping ? FramesOf(v, v.loop_start) : 0;
+            uint32_t end = FramesOf(v, v.looping ? v.loop_start + v.loop_len : v.play_len);
+            if (f >= end) {
+                if (!v.looping || end <= start) {
+                    v.playing = false;
+                    v.pos = 0;
+                    break;
+                }
+                v.pos = start + fmod(v.pos - start, double(end - start));
+                f = uint32_t(v.pos);
+            }
+            if (!v.data) break;
+            a = Sample(v, base, f, 0);
+            b = mono ? a : Sample(v, base, f, 1);
+            uint32_t next = f + 1 < end ? f + 1 : v.looping ? start : f;
+            a1 = Sample(v, base, next, 0);
+            b1 = mono ? a1 : Sample(v, base, next, 1);
+        }
+        float t = float(v.pos - f);
+        a = (a + (a1 - a) * t) * gain;
+        b = (b + (b1 - b) * t) * gain;
+        const float l = a * g[0][0] + b * g[1][0], r = a * g[0][1] + b * g[1][1];
+        out[i * 2] += l;
+        out[i * 2 + 1] += r;
+        if (dump_group) {
+            g_dump.group[dump_group][i * 2] += l;
+            g_dump.group[dump_group][i * 2 + 1] += r;
+        }
+        const float ml = l < 0 ? -l : l, mr = r < 0 ? -r : r;
+        vpk = ml > vpk ? ml : vpk;
+        vpk = mr > vpk ? mr : vpk;
+        v.pos += step;
+    }
+}
+
+// game:\mixcheck.txt: the voice mixed both ways, the loop's result kept; the largest difference of a sample and of the
+// position are logged every 5 s
+struct FastCheck {
+    uint32_t voices, pos_differ, state_differ;
+    float max_diff;
+} g_fastcheck = {0, 0, 0, 0.0f};
+
 void Render(float* out, uint32_t frames) {
     std::memset(out, 0, frames * 2 * sizeof(float));
     if (!g_dump.read) {
@@ -944,6 +1198,11 @@ void Render(float* out, uint32_t frames) {
     DsLock lock;
     MixHold hold;
     DrainPendLocked();
+    const bool mix_check = MixCheck();
+    if (s_fast_used || mix_check) {
+        memset(s_fast_acc, 0, sizeof(s_fast_acc));
+        s_fast_used = false;
+    }
     WatchOverlap();
     // bring-up: voices that exist and voices that play, every 5 s
     static uint32_t diag_frames = 0, diag_max_playing = 0;
@@ -993,87 +1252,36 @@ void Render(float* out, uint32_t frames) {
         // a second (log of 2026-11-18 06:50)
         const bool mono = v.channels == 1;
         uint32_t i = 0;
-        for (; i < frames; i++) {
-            if (!idle) {
-                if (v.mod.sample == 0) {
-                    off = !v.mod.Step();
-                    step = 48000.0 / audio::kRate * v.voice3d.PitchRatio(pitch + v.mod.pitch);
-                    gain = v.mod.gain;
+        bool fast_done = false;
+        if (!dump_group && (g_perf_opt || mix_check)) {
+            if (mix_check && mono && !v.stream) {
+                // both ways from the same state: the fast one on a copy, into a buffer of its own
+                Voice copy = v;
+                double cstep = step;
+                float cgain = gain, cvpk = 0;
+                bool coff = off;
+                uint32_t cdone = 0;
+                memset(s_fast_vacc, 0, frames * 2 * sizeof(float));
+                if (MixMonoFast(copy, base, frames, s_fast_vacc, g, pitch, idle, cstep, cgain, coff, cvpk, cdone)) {
+                    std::vector<float> before(out, out + frames * 2);
+                    uint32_t li = 0;
+                    MixVoiceLoop(v, base, frames, out, g, pitch, idle, step, gain, off, vpk, li, mono, dump_group);
+                    float md = 0;
+                    for (uint32_t k = 0; k < frames * 2; k++) md = std::max(md, fabsf((out[k] - before[k]) - s_fast_vacc[k]));
+                    g_fastcheck.voices++;
+                    g_fastcheck.max_diff = std::max(g_fastcheck.max_diff, md);
+                    if (fabs(copy.pos - v.pos) > 0.01) g_fastcheck.pos_differ++;
+                    if (copy.playing != v.playing || cdone != li || coff != off || (!idle && copy.mod.sample != v.mod.sample))
+                        g_fastcheck.state_differ++;
+                    i = li;
+                    fast_done = true;
                 }
-                v.mod.sample = (v.mod.sample + 1) % audio::kFrameSamples;
-                if (off) break;
+            } else if (g_perf_opt && MixMonoFast(v, base, frames, s_fast_acc, g, pitch, idle, step, gain, off, vpk, i)) {
+                s_fast_used = true;
+                fast_done = true;
             }
-            uint32_t f = uint32_t(v.pos);
-            float a, b, a1, b1;  // this frame and the next, interpolated between
-            if (v.stream) {
-                while (!v.packets.empty() && f >= FramesOf(v, v.packets.front().size)) {
-                    Packet pk = v.packets.front();
-                    v.packets.pop_front();
-                    pk.used = pk.size;
-                    Complete(v, pk, 0);
-                    v.pos -= FramesOf(v, pk.size);
-                    f = uint32_t(v.pos);
-                }
-                if (v.packets.empty()) {
-                    v.pos = 0;
-                    v.ResetAdpcm();
-                    // a stopping stream out of data is done: its release cannot run on, and it must not wait for a
-                    // refill as a stalled song does
-                    if (v.ending || v.stopping) Deactivate(v);
-                    else if (v.starved_at < 0) {
-                        v.starved_at = NowMs();
-                        static unsigned reported = 0;
-                        if (reported++ < 16) LOGW("dsound: stream %08X ran out of packets mid-wave, still PLAYING for its refill", v.obj);
-                    }
-                    break;
-                }
-                Packet& pk = v.packets.front();
-                a = Sample(v, pk.data, f, 0);
-                b = mono ? a : Sample(v, pk.data, f, 1);
-                if (f + 1 < FramesOf(v, pk.size)) {
-                    a1 = Sample(v, pk.data, f + 1, 0);
-                    b1 = mono ? a1 : Sample(v, pk.data, f + 1, 1);
-                } else if (v.packets.size() > 1) {
-                    a1 = Sample(v, v.packets[1].data, 0, 0);
-                    b1 = mono ? a1 : Sample(v, v.packets[1].data, 0, 1);
-                } else {
-                    a1 = a;
-                    b1 = b;
-                }
-            } else {
-                uint32_t start = v.looping ? FramesOf(v, v.loop_start) : 0;
-                uint32_t end = FramesOf(v, v.looping ? v.loop_start + v.loop_len : v.play_len);
-                if (f >= end) {
-                    if (!v.looping || end <= start) {
-                        v.playing = false;
-                        v.pos = 0;
-                        break;
-                    }
-                    v.pos = start + fmod(v.pos - start, double(end - start));
-                    f = uint32_t(v.pos);
-                }
-                if (!v.data) break;
-                a = Sample(v, base, f, 0);
-                b = mono ? a : Sample(v, base, f, 1);
-                uint32_t next = f + 1 < end ? f + 1 : v.looping ? start : f;
-                a1 = Sample(v, base, next, 0);
-                b1 = mono ? a1 : Sample(v, base, next, 1);
-            }
-            float t = float(v.pos - f);
-            a = (a + (a1 - a) * t) * gain;
-            b = (b + (b1 - b) * t) * gain;
-            const float l = a * g[0][0] + b * g[1][0], r = a * g[0][1] + b * g[1][1];
-            out[i * 2] += l;
-            out[i * 2 + 1] += r;
-            if (dump_group) {
-                g_dump.group[dump_group][i * 2] += l;
-                g_dump.group[dump_group][i * 2 + 1] += r;
-            }
-            const float ml = l < 0 ? -l : l, mr = r < 0 ? -r : r;
-            vpk = ml > vpk ? ml : vpk;
-            vpk = mr > vpk ? mr : vpk;
-            v.pos += step;
         }
+        if (!fast_done) MixVoiceLoop(v, base, frames, out, g, pitch, idle, step, gain, off, vpk, i, mono, dump_group);
         // a starved stream's voice still runs, and so do its envelopes, for the rest of the block
         bool running = v.stream ? v.active : v.playing;
         for (uint32_t k = i + 1; !idle && running && !off && k < frames; k++) {
@@ -1083,11 +1291,19 @@ void Render(float* out, uint32_t frames) {
         NoteLoud(v, vpk);
         if (off) ReleaseEnded(v);
     }
+    if (s_fast_used)
+        for (uint32_t k = 0; k < frames * 2; k++) out[k] += s_fast_acc[k];
     diag_max_playing = std::max(diag_max_playing, playing);
     g_ds_playing_now = playing;
     if ((diag_frames += frames) >= audio::kRate * 5) {
         LOGI("dsound: %u voices, up to %u playing in the last 5 s; mixer com g_lock %.0f ms, threads do jogo esperando g_lock %.0f ms",
              unsigned(g_voices.size()), diag_max_playing, double(g_mix_hold_ns.exchange(0)) / 1e6, double(g_ds_wait_ns.exchange(0)) / 1e6);
+        if (mix_check) {
+            LOGI("dsound: mono fast check: %u voice blocks mixed both ways, largest sample difference %.6f, position "
+                 "differs in %u, state (playing, frames run, envelope) in %u", g_fastcheck.voices, double(g_fastcheck.max_diff),
+                 g_fastcheck.pos_differ, g_fastcheck.state_differ);
+            g_fastcheck.max_diff = 0;
+        }
         LOGI("dsound: mix peak %.2f, %u samples over 1.0, limiter down to %.2f; streams refilled late %d times (%lld ms silent)",
              double(g_mix_peak), g_clip_frames, double(g_lim_min), g_gap_n, (long long)g_gap_ms);
         LOGI("dsound: stream GetStatus so far: %u from the published word, %u under g_lock (%u checked, %u stale)", g_sgs_fast,
