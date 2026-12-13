@@ -57,18 +57,20 @@ double g_carry = 0;
 std::vector<uint32_t> g_replay_steps;
 // game:\passo.txt: the most a frame advances, in seconds (cars shook at rest on the console with 1/15, test of
 // 2026-11-16: a hypothesis to check with 0.034, one step of 1/30)
-// game:\subpasso.txt: the largest physics substep in seconds, 0.034 to 0.067 (without it 1/30, the console's step:
-// with 1/15 the cars shook at rest). A larger one runs fewer extra physics steps in a slow frame (MC3, 2026-11-17)
+// game:\subpasso.txt: the largest physics substep in seconds, 0.033 to 0.067 (with 1/15 the cars shook at rest). A larger
+// one runs fewer extra physics steps in a slow frame (MC3, 2026-11-17). Without the file 1/20 since 2026-12-13: Eduardo
+// drove it on the console in a busy race with more rivals, no shaking, extra steps 1.77 -> 0.99 a frame, +0.7 to 1.3
+// fps (logs\console\mc3_360_20261213_1504_rodada15_subpasso005.log); 0.0333 brings back the console's 1/30
 double MaxSubstep() {
     static double v = -1;
     if (v < 0) {
-        v = 1.0 / 30.0 + 1e-4;
+        v = 0.05 + 1e-4;
         if (FILE* f = fopen("game:\\subpasso.txt", "rb")) {
             char b[32] = {0};
             fread(b, 1, sizeof(b) - 1, f);
             fclose(f);
             double x = strtod(b, NULL);
-            if (x >= 0.034 && x <= 0.067) v = x + 1e-4;
+            if (x >= 0.033 && x <= 0.067) v = x + 1e-4;
         }
         LOGI("timing: the largest physics substep is %.4f s (game:\\subpasso.txt)", v);
     }

@@ -13,15 +13,16 @@ A versão mais fluida até agora, principalmente quando você está colado ou do
 - O mixer de som ficou mais leve: os sons de motor, trânsito e efeitos (mono) são misturados com conta inteira e vetorial, quatro amostras de cada vez. Perto dos adversários, onde tocam de 30 a 50 sons ao mesmo tempo, o mixer agora segura a trava do som cerca de um terço do tempo de antes.
 - O jogo não fica mais esperando o som: o mixer passa a trava direto para o jogo entre um som e outro, então o jogo espera de 6 a 20 milissegundos a cada 5 segundos, em vez de 100 a 350.
 - Zerar memória ficou mais rápido: o jogo zera estruturas e tabelas (entre elas a da colisão dos carros) em mais de 650 lugares. Isso era feito uma palavra por vez; agora é uma zeragem direta.
+- Menos passos de física quando o jogo fica lento: o maior passo da física agora é 1/20 de segundo em vez de 1/30. Perto dos adversários o jogo roda mais ou menos um passo de física a menos por quadro (quase 3 ms a menos) e ganha cerca de 1 fps em todo lugar, sem tremer.
 
-As três mudanças foram conferidas contra o código original (o som bloco a bloco e cada zeragem palavra por palavra), sem nenhuma diferença.
+As três primeiras mudanças foram conferidas contra o código original (o som bloco a bloco e cada zeragem palavra por palavra), sem nenhuma diferença.
 
 ## Situação
 
 - Abre os menus, a carreira, o modo livre e as corridas. Música, som dos motores, HUD, minimapa, desfoque de velocidade e a luz dos faróis no chão funcionam.
 - A imagem original de 720x480 é desenhada com qualidade total e mostrada em 1280x720, widescreen.
 - A corrida segue o tempo real: quando um quadro demora mais, o jogo avança o tempo que passou, e o cronômetro, o trânsito e os adversários não ficam em câmera lenta.
-- A física dos carros roda em passos curtos, de no máximo 1/30 de segundo, como no Xbox original, mesmo quando o quadro é mais longo. Assim os carros não tremem parados e a direção responde como deve.
+- A física dos carros roda em passos curtos, de no máximo 1/20 de segundo, mesmo quando o quadro é mais longo. Assim os carros não tremem parados e a direção responde como deve.
 - O som 5.1 do jogo é reduzido para estéreo sem estourar: a música não pende para um lado e um limitador segura os picos quando muitos sons tocam juntos.
 - O motor acompanha o giro do carro: o jogo coloca o giro de cada carro na submixagem por onde tocam os sons do motor, e essa submixagem agora posiciona o som. Assim o trânsito, as buzinas e as batidas também vêm de onde estão e ficam mais baixos com a distância.
 - A música acompanha mesmo com fps baixo, a música do menu não toca mais por cima da corrida e os sons saem com menos atraso.
@@ -46,9 +47,9 @@ Medido no meu console RGH, em 720p, com o `trafego.txt` e o `lod.txt` padrão. O
 | Onde | FPS |
 |---|---|
 | Menus e telas de abertura | 25 a 30 |
-| Ruas leves (áreas abertas, pouca coisa em volta) | 16 a 20 |
-| Ruas médias | 13 a 16 |
-| Ruas pesadas (centro, muitos prédios e trânsito) | 10 a 12 |
+| Ruas leves (áreas abertas, pouca coisa em volta) | 19 a 23 |
+| Ruas médias | 15 a 16 |
+| Ruas pesadas (centro, muitos prédios e trânsito) | 11 a 13 |
 
 O jogo foi feito para 30 fps no Xbox original. Aqui o limite é o processador: o código x86 traduzido roda mais devagar no PowerPC do 360 do que o original rodava no processador dele. A física em passos curtos custa alguns milissegundos por quadro, mas é o que mantém os carros estáveis e o controle certo com o tempo real.
 
@@ -129,7 +130,7 @@ Arquivos na pasta do jogo, ao lado do `default.xex`:
 | `lod.txt` | Um número de 0.4 a 1.0: a que distância os modelos trocam para a versão detalhada e os objetos da cidade são desenhados. `1.0` é o original, `0.75` é o padrão |
 | `desfoque.txt` | Um número de 0 a 1: a força do desfoque de velocidade. `1` é o jogo original, `0.3` é o padrão, `0` desliga |
 | `passo.txt` | Um número de 0.034 a 0.134: quanto tempo, em segundos, um quadro pode avançar a corrida. `0.1` é o padrão. Menor deixa o carro mais fácil de controlar com fps baixo, mas a corrida fica um pouco mais lenta que o tempo real |
-| `subpasso.txt` | Um número de 0.034 a 0.067: o maior passo da física, em segundos. `0.0333` (1/30) é o padrão. Maior dá um pouco mais de fps, mas com `0.067` os carros voltam a tremer parados |
+| `subpasso.txt` | Um número de 0.033 a 0.067: o maior passo da física, em segundos. `0.05` (1/20) é o padrão, `0.0333` (1/30) é o do Xbox original. Maior dá um pouco mais de fps, mas com `0.067` os carros tremem parados |
 | `aspect43.txt` | Arquivo vazio: avisa o jogo que a TV é 4:3 |
 | `sem_widescreen.txt` | Arquivo vazio: 720p em 4:3 |
 | `sem_720p.txt` | Arquivo vazio: saída em 640x480 |

@@ -13,15 +13,16 @@ The smoothest version so far, especially when you're right behind or next to the
 - The sound mixer is lighter: engine, traffic and effect sounds (mono) are mixed with whole-number and vector math, four samples at a time. Near the opponents, where 30 to 50 sounds play at once, the mixer now holds the sound lock about a third as long.
 - The game no longer waits behind the sound: the mixer hands the lock straight to the game between one sound and the next, so the game waits 6 to 20 milliseconds every 5 seconds instead of 100 to 350.
 - Clearing memory is faster: the game clears structures and tables (car collision among them) in more than 650 places. That used to be done one word at a time; now it is a single direct clear.
+- Fewer physics steps when the game slows down: the largest physics step is now 1/20 of a second instead of 1/30. Near the opponents the game runs about one physics step less per frame (almost 3 ms saved) and gains about 1 fps everywhere, with no shaking.
 
-All three were checked against the original code (sound block by block and every memory clear word by word) with no differences.
+The first three were checked against the original code (sound block by block and every memory clear word by word) with no differences.
 
 ## Where it stands
 
 - Boots to the menus, career, free roam and races. Music, engine sounds, the HUD, the minimap, the speed blur and the headlights on the road all work.
 - The original 720x480 picture is drawn at full quality and shown at 1280x720, widescreen.
 - The race follows real time: when a frame takes longer, the game advances the time that passed, so the race clock, traffic and opponents don't go into slow motion.
-- Car physics runs in short steps of at most 1/30 of a second, like on the original Xbox, even when a frame takes longer. Cars don't shake when stopped and the steering responds the way it should.
+- Car physics runs in short steps of at most 1/20 of a second, even when a frame takes longer. Cars don't shake when stopped and the steering responds the way it should.
 - The game's 5.1 sound is folded to stereo without clipping: the music doesn't lean to one side, and a limiter holds the peaks when many sounds play at once.
 - Engines rev with the car: the game sets each car's revs on the submix its engine sounds play through, and that submix now places the sound, so traffic, horns and impacts also come from where they are and fade with distance.
 - The music keeps up even at a low frame rate, the menu's song no longer plays over the race's, and sounds come out with less delay.
@@ -46,9 +47,9 @@ Measured on my RGH console, 720p, with the default `trafego.txt` and `lod.txt`. 
 | Where | FPS |
 |---|---|
 | Menus and boot screens | 25 to 30 |
-| Light streets (open areas, little around) | 16 to 20 |
-| Medium streets | 13 to 16 |
-| Heavy streets (downtown, many buildings and traffic) | 10 to 12 |
+| Light streets (open areas, little around) | 19 to 23 |
+| Medium streets | 15 to 16 |
+| Heavy streets (downtown, many buildings and traffic) | 11 to 13 |
 
 The game was made for 30 fps on the original Xbox. Here the CPU is the limit: the translated x86 code runs slower on the 360's PowerPC than the original did on its own CPU. The short physics steps cost a few milliseconds per frame, but they're what keeps the cars stable and the controls right in real time.
 
@@ -129,7 +130,7 @@ Files in the game folder, next to `default.xex`:
 | `lod.txt` | One number from 0.4 to 1.0: how far away models switch to their detailed versions and city props are drawn. `1.0` is the original, `0.75` is the default |
 | `desfoque.txt` | One number from 0 to 1: the strength of the speed blur. `1` is the original game, `0.3` is the default, `0` turns it off |
 | `passo.txt` | One number from 0.034 to 0.134: how much time, in seconds, one frame can move the race forward. `0.1` is the default. Lower makes the car easier to control at a low frame rate, but the race runs a bit slower than real time |
-| `subpasso.txt` | One number from 0.034 to 0.067: the largest physics step, in seconds. `0.0333` (1/30) is the default. Larger gives a little more fps, but at `0.067` the cars shake again when stopped |
+| `subpasso.txt` | One number from 0.033 to 0.067: the largest physics step, in seconds. `0.05` (1/20) is the default, `0.0333` (1/30) is the original Xbox's. Larger gives a little more fps, but at `0.067` the cars shake when stopped |
 | `aspect43.txt` | Empty file: tells the game the TV is 4:3 |
 | `sem_widescreen.txt` | Empty file: 720p in 4:3 |
 | `sem_720p.txt` | Empty file: 640x480 output |
