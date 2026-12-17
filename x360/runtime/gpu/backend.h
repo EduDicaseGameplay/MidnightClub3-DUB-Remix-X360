@@ -20,8 +20,8 @@ extern bool g_skip_frame;
 // JSRF: widescreen, como no Unleashed. g_wide_on: 16:9 em HD, decidido em Init. g_wide_scene: a cena atual e alargada (o jogo
 // avisa pelo objeto de fluxo; titulo e logos ficam 4:3).
 extern volatile bool g_wide_on, g_wide_scene;
-// JSRF: modo de video, trocado no painel do seletor. 0: 1280x720 em 16:9. 1: original, 640x480 em 4:3, com 4x MSAA, filtro
-// anisotropico e nitidez na saida. O renderizador aplica no fim do Present.
+// modo de video. 0: quadros desenhados em 1280x720. 1 (game:\sem_720p.txt): no tamanho que o jogo pede (MC3: 720x480 em
+// 16:9). O renderizador aplica no fim do Present.
 extern volatile int g_video_mode;
 extern const uint8_t* volatile g_movie_frame;  // game/movie.cpp: a 640x480 DXT1 picture shown instead of the target
 extern uint32_t g_draws_asked;  // draws the title asked for, skipped or not

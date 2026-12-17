@@ -132,6 +132,11 @@ void Color(uint32_t argb, float* o) {
 #endif
 const bool kVertexCache = VERTEX_CACHE != 0;
 const size_t kVertexCacheBytes = 64u << 20;
+// MC3 rodada 13: the buffers of the GPU for cached geometry (GpuGeometry)
+const size_t kGpuGeometryBytes = 32u << 20;
+// MC3 rodada 16: what two 1280x720 colour textures and the depth one take over 720x480 ones, left out of that budget
+// (the console's worst moment had 42 MB free)
+const size_t kHdTargetBytes = 7u << 20;
 int64_t g_asm_indices = 0;
 const uint32_t kSystemPool = 0xB4000000;  // DrawUP's ring and other host memory (kernel/memory.h): never cached
 
@@ -368,6 +373,14 @@ const char* kPresentSharpPs =
 const int kGammas[] = {145, 100, 115, 130};  // in hundredths; the first is the default
 volatile int g_gamma_i = 0;
 
+// MC3 rodada 16 (2026-12-17): an edge of a title's rectangle in a target drawn larger. Pixel centres are at whole
+// coordinates here, so geometry from a to b covers the pixels ceil(a) to ceil(b) - 1, and scissors and clears take the
+// same ones: rounded down, the minimap's alpha mask (viewport 47,323 128x128) ended one column and one row before the
+// dark quad drawn over it, a line at its right and at its bottom.
+inline LONG ScaledEdge(LONG v, uint32_t real, uint32_t asked) {
+    return v <= 0 || real == asked ? v : LONG((uint32_t(v) * real + asked - 1) / asked);
+}
+
 // one guest surface the title draws to
 struct Target {
     uint32_t data, w, h;  // w, h: o tamanho real
@@ -428,7 +441,7 @@ public:
     XenosBackend()
         : d3d_(NULL), dev_(NULL), host_bb_(NULL), rt_(NULL), ds_(NULL), owner_(0), out_w_(1280), out_h_(720), hd_targets_(false), hiz_on_(false), msaa_(false), aniso_(false), hidef_(false), wide_tv_(false), mode_now_(-1), present_sharp_ps_(NULL), wide_shift_now_(1e9f), wide_scale_now_(1e9f), hud_next_(0xFFFFFFFFu), hud_side_(0),
           guest_w_(640), guest_h_(480), osd_tex_(NULL), osd_seq_(0), blit_vs_(NULL), blit_ps_(NULL), solid_ps_(NULL), present_ps_(NULL), blit_shown_(false), movie_tex_(NULL), movie_last_(NULL), blit_decl_(NULL), vs_fixed_last_(true),
-          vsc_epoch_(0), gc_hit_(0), gc_miss_(0), gc_store_(0), gpu_bytes_(0), gpu_draws_(0), up_draws_(0), gpu_made_(0), gpu_failed_(0), up_bytes_(0), gpu_skip_bytes_(0), gpu_low_mem_(false), gpu_drops_(0), gpu_free_mb_(0), last_vs_(NULL), cur_decl_(NULL), cur_vs_(NULL), cur_ps_(NULL), pk_ps_(NULL), pk_gen_(0), pk_handle_(0), pk_sblend_(false), cur_vp_w_(0), cur_vp_h_(0), vs_memo_prog_(NULL), vs_memo_regs_(0), vs_memo_(NULL), surf_w_(0), surf_h_(0), surf_z_(0), cap_(NULL), cap_n_(0), cap_draw_(0), vcache_bytes_(0), vc_hit_(0), vc_miss_(0), vc_none_(0), px_gen_(0), ff_w_(0), ff_h_(0), frames_(0), draws_(0), skip_assemble_(0), skip_bind_(0), skip_shader_(0),
+          vsc_epoch_(0), gc_hit_(0), gc_miss_(0), gc_store_(0), gpu_bytes_(0), gpu_budget_(kGpuGeometryBytes), frame_fence_(0), gpu_late_(0), gpu_draws_(0), up_draws_(0), gpu_made_(0), gpu_failed_(0), up_bytes_(0), gpu_skip_bytes_(0), gpu_low_mem_(false), gpu_drops_(0), gpu_free_mb_(0), last_vs_(NULL), cur_decl_(NULL), cur_vs_(NULL), cur_ps_(NULL), pk_ps_(NULL), pk_gen_(0), pk_handle_(0), pk_sblend_(false), cur_vp_w_(0), cur_vp_h_(0), vs_memo_prog_(NULL), vs_memo_regs_(0), vs_memo_(NULL), surf_w_(0), surf_h_(0), surf_z_(0), cap_(NULL), cap_n_(0), cap_draw_(0), vcache_bytes_(0), vc_hit_(0), vc_miss_(0), vc_none_(0), px_gen_(0), ff_w_(0), ff_h_(0), frames_(0), draws_(0), skip_assemble_(0), skip_bind_(0), skip_shader_(0),
           skip_prims_(0), memo_ok_(false), ps_known_(false), vs_known_(false), ff_loaded_(false), tail_known_(false),
           depth_ps_(NULL), edram_ds_(NULL), depth_saves_(0), depth_restores_(0), depth_copies_(0), queries_made_(0),
           reports_done_(0), aud_points_(0), aud_sprites_(0), aud_vblend_(0), written_gpu_copies_(0) {
@@ -700,7 +713,10 @@ private:
         DWORD fence;
     };
     std::vector<GpuFree> gpu_free_;
-    size_t gpu_bytes_;
+    size_t gpu_bytes_, gpu_budget_;
+    // MC3 rodada 16: is the GPU what limits the frame rate? Presents that found the GPU still on the frame before
+    DWORD frame_fence_;
+    uint32_t gpu_late_;
     uint32_t gpu_draws_, up_draws_, gpu_made_, gpu_failed_;
     uint64_t up_bytes_, gpu_skip_bytes_;
     bool gpu_low_mem_;
@@ -970,7 +986,9 @@ Target* XenosBackend::EnsureTarget(const Surface& s, bool depth, uint32_t w, uin
     t->data = s.data;
     t->lw = w;
     t->lh = h;
-    if (hd_targets_ && w == 640 && h == 480) {
+    // MC3 rodada 16 (2026-12-17): the title's 16:9 frame is 720x480 (X-13) and was drawn at that size, the picture only
+    // stretched to 720p at the end: drawn at 1280x720 too. Its 360x240 passes (glow, blur) keep their size.
+    if (hd_targets_ && (w == 640 || w == 720) && h == 480) {
         w = 1280;
         h = 720;
     }
@@ -1048,11 +1066,14 @@ void XenosBackend::ApplyVideoMode(int mode) {
         ForgetStates();
     }
     hd_targets_ = hidef_ && mode == 0;
-    msaa_ = mode == 1;
-    aniso_ = mode == 1;
-    g_wide_on = wide_tv_ && mode == 0;
-    LOGI("gpu: modo %d: quadros em %s, widescreen %s, 4x MSAA %s", mode, hd_targets_ ? "1280x720" : "640x480", g_wide_on ? "ligado" : "desligado",
-         msaa_ ? "ligado" : "desligado");
+    // MC3 rodada 16: mode 1 (game:\sem_720p.txt) is the title's own size and nothing else: JSRF's 4:3, MSAA and sharper
+    // filter of that mode are not wanted here
+    msaa_ = false;
+    aniso_ = false;
+    g_wide_on = wide_tv_;
+    gpu_budget_ = kGpuGeometryBytes - (hd_targets_ ? kHdTargetBytes : 0);
+    LOGI("gpu: modo %d: quadros em %s, widescreen %s", mode, hd_targets_ ? "1280x720" : "tamanho original (720x480 ou 640x480)",
+         g_wide_on ? "ligado" : "desligado");
 }
 
 void XenosBackend::Resolve(Target* t) {
@@ -1084,19 +1105,22 @@ void XenosBackend::UploadFromGuest(Target* t, const Surface& s) {
     if (px.empty()) return;
     uint32_t w = std::min(t->lw, d.width), h = std::min(t->lh, d.height);
     std::vector<uint32_t> lin(size_t(t->w) * t->h, 0);
+    std::vector<uint32_t> from(t->w);  // the column each one comes from (a 1280x720 target: no division a pixel)
+    for (uint32_t x = 0; x < t->w; x++) from[x] = x * t->lw / t->w;
     for (uint32_t y = 0; y < t->h; y++) {
         uint32_t sy = y * t->lh / t->h;
         if (sy >= h) break;
         const uint8_t* row = &px[size_t(sy) * pitch];
         uint32_t* dst = &lin[size_t(y) * t->w];
         for (uint32_t x = 0; x < t->w; x++) {
-            uint32_t sx = x * t->lw / t->w;
+            uint32_t sx = from[x];
             if (sx >= w) break;
             const uint8_t* src = row + sx * 4;
             dst[x] = uint32_t(src[3]) << 24 | uint32_t(src[2]) << 16 | uint32_t(src[1]) << 8 | src[0];
         }
     }
     WritePixels(t, lin);
+    LOG_FIRST(6, "gpu: pixels the CPU wrote go to target %08X, %ux%u drawn at %ux%u (frame %u)", t->data, t->lw, t->lh, t->w, t->h, frames_);
     t->has_content = true;
     t->cpu_epoch = DirtyEpoch(t->data);
     t->cpu_sig = SampleSig(static_cast<const uint8_t*>(kernel::HostPtr(d.data)), d.pitch * d.height);
@@ -1109,10 +1133,10 @@ void XenosBackend::MaskedClear(const State& s, const std::vector<D3DRECT>& rects
     std::vector<D3DRECT> rs = rects;
     if (rs.empty()) {
         D3DRECT r;
-        r.x1 = LONG(s.viewport.x * t->w / t->lw);
-        r.y1 = LONG(s.viewport.y * t->h / t->lh);
-        r.x2 = LONG((s.viewport.x + s.viewport.w) * t->w / t->lw);
-        r.y2 = LONG((s.viewport.y + s.viewport.h) * t->h / t->lh);
+        r.x1 = ScaledEdge(LONG(s.viewport.x), t->w, t->lw);
+        r.y1 = ScaledEdge(LONG(s.viewport.y), t->h, t->lh);
+        r.x2 = ScaledEdge(LONG(s.viewport.x + s.viewport.w), t->w, t->lw);
+        r.y2 = ScaledEdge(LONG(s.viewport.y + s.viewport.h), t->h, t->lh);
         rs.push_back(r);
     }
     const float c[4] = {((color >> 16) & 0xFF) / 255.0f, ((color >> 8) & 0xFF) / 255.0f, (color & 0xFF) / 255.0f, (color >> 24) / 255.0f};
@@ -1447,10 +1471,10 @@ void XenosBackend::Clear(const State& s, uint32_t count, const uint8_t* rects, u
         r.y2 = LONG(__loadwordbytereverse(i * 16 + 12, rects));
         {
             const Target* cl = rt_ ? rt_ : ds_;
-            r.x1 = r.x1 * LONG(cl->w) / LONG(cl->lw);
-            r.x2 = r.x2 * LONG(cl->w) / LONG(cl->lw);
-            r.y1 = r.y1 * LONG(cl->h) / LONG(cl->lh);
-            r.y2 = r.y2 * LONG(cl->h) / LONG(cl->lh);
+            r.x1 = ScaledEdge(r.x1, cl->w, cl->lw);
+            r.x2 = ScaledEdge(r.x2, cl->w, cl->lw);
+            r.y1 = ScaledEdge(r.y1, cl->h, cl->lh);
+            r.y2 = ScaledEdge(r.y2, cl->h, cl->lh);
         }
         rs.push_back(r);
     }
@@ -1844,10 +1868,10 @@ void XenosBackend::SetStates(const State& s, const Assembled& a) {
         x0 = 320 + (x0 - 320) * 3 / 4;
         x1 = 320 + (x1 - 320) * 3 / 4;
     }
-    x0 = x0 * LONG(W) / LONG(LW);
-    x1 = x1 * LONG(W) / LONG(LW);
-    y0 = y0 * LONG(H) / LONG(LH);
-    y1 = y1 * LONG(H) / LONG(LH);
+    x0 = ScaledEdge(x0, W, LW);
+    x1 = ScaledEdge(x1, W, LW);
+    y0 = ScaledEdge(y0, H, LH);
+    y1 = ScaledEdge(y1, H, LH);
     RECT r = {std::max<LONG>(0, std::min<LONG>(x0, W)), std::max<LONG>(0, std::min<LONG>(y0, H)),
               std::max<LONG>(0, std::min<LONG>(x1, W)), std::max<LONG>(0, std::min<LONG>(y1, H))};
     if (r.left != cur_scissor_.left || r.top != cur_scissor_.top || r.right != cur_scissor_.right || r.bottom != cur_scissor_.bottom) {
@@ -2308,7 +2332,6 @@ void XenosBackend::DropGeometry(GCache& g) {
 // failed"); the best tested release stays at ~85 MB free in a race. Each buffer takes whole 4 KB pages (counted so
 // now), the budget is 32 MB, and the real free memory guards it: no new buffer under kGpuStopFree, and all of them let
 // go under kGpuDropFree (GuardGpuGeometry, every 30 frames).
-const size_t kGpuGeometryBytes = 32u << 20;
 const size_t kGpuStopFree = 64u << 20, kGpuDropFree = 40u << 20;
 inline uint32_t GpuPages(uint32_t bytes) { return (bytes + 4095u) & ~4095u; }
 bool XenosBackend::GpuGeometry(GCache& g) {
@@ -2316,7 +2339,7 @@ bool XenosBackend::GpuGeometry(GCache& g) {
     if (!g.verts || !g.idx || !g.icount || !g.vertex_count || ++g.hits < 3) return false;
     const uint32_t vbytes = g.vertex_count * g.nregs * 16, ibytes = g.icount * 4;
     const uint32_t taken = GpuPages(vbytes) + GpuPages(ibytes);
-    if (gpu_low_mem_ || gpu_bytes_ + taken > kGpuGeometryBytes) {
+    if (gpu_low_mem_ || gpu_bytes_ + taken > gpu_budget_) {
         gpu_skip_bytes_ += vbytes + ibytes;
         return false;
     }
@@ -3215,6 +3238,8 @@ void XenosBackend::Present(const Surface& front) {
         blit_shown_ = false;
     }
     DrawOsd();
+    if (frame_fence_ && dev_->IsFencePending(frame_fence_)) gpu_late_++;
+    frame_fence_ = dev_->InsertFence();
     dev_->Present(NULL, NULL, NULL, NULL);
     frames_++;
     if (g_video_mode != mode_now_) ApplyVideoMode(g_video_mode);
@@ -3240,6 +3265,9 @@ void XenosBackend::Present(const Surface& front) {
              "states %.2f, samplers %.2f, constants %.2f, draw calls %.2f, present %.2f; title and the rest %.2f",
              frame_ms, ms[kPfAssemble], ms[kPfTexture], ms[kPfUpload], g_uploads, ms[kPfBind], ms[kPfShader], ms[kPfState],
              ms[kPfSampler], ms[kPfConst], ms[kPfDraw], ms[kPfPresent], frame_ms - sum);
+        LOGI("gpu: the GPU was still on the frame before at %u of %u presents; the title's frame is drawn at %s", gpu_late_, f,
+             hd_targets_ ? "1280x720" : "its own size");
+        gpu_late_ = 0;
         g_uploads = 0;
         double cms[kCpCount];
         for (int i = 0; i < kCpCount; i++) {

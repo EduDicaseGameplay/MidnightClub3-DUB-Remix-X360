@@ -10,17 +10,18 @@ Não é emulador nem retrocompatibilidade. O código x86 do jogo é traduzido pa
 
 A versão mais fluida até agora, principalmente quando você está colado ou do lado dos adversários da corrida:
 
+- O jogo agora é desenhado em 1280x720 de verdade. Antes era desenhado em 720x480 e só esticado no fim. Placas, letreiros, prédios, carros e o minimapa ficam bem mais nítidos, com o mesmo fps no meu console.
 - O mixer de som ficou mais leve: os sons de motor, trânsito e efeitos (mono) são misturados com conta inteira e vetorial, quatro amostras de cada vez. Perto dos adversários, onde tocam de 30 a 50 sons ao mesmo tempo, o mixer agora segura a trava do som cerca de um terço do tempo de antes.
 - O jogo não fica mais esperando o som: o mixer passa a trava direto para o jogo entre um som e outro, então o jogo espera de 6 a 20 milissegundos a cada 5 segundos, em vez de 100 a 350.
 - Zerar memória ficou mais rápido: o jogo zera estruturas e tabelas (entre elas a da colisão dos carros) em mais de 650 lugares. Isso era feito uma palavra por vez; agora é uma zeragem direta.
 - Menos passos de física quando o jogo fica lento: o maior passo da física agora é 1/20 de segundo em vez de 1/30. Perto dos adversários o jogo roda mais ou menos um passo de física a menos por quadro (quase 3 ms a menos) e ganha cerca de 1 fps em todo lugar, sem tremer.
 
-As três primeiras mudanças foram conferidas contra o código original (o som bloco a bloco e cada zeragem palavra por palavra), sem nenhuma diferença.
+As mudanças do mixer, da trava do som e da zeragem de memória foram conferidas contra o código original (o som bloco a bloco e cada zeragem palavra por palavra), sem nenhuma diferença.
 
 ## Situação
 
 - Abre os menus, a carreira, o modo livre e as corridas. Música, som dos motores, HUD, minimapa, desfoque de velocidade e a luz dos faróis no chão funcionam.
-- A imagem original de 720x480 é desenhada com qualidade total e mostrada em 1280x720, widescreen.
+- A imagem é desenhada em 1280x720, widescreen (o original era 720x480). O brilho das luzes e o desfoque ficam no tamanho original.
 - A corrida segue o tempo real: quando um quadro demora mais, o jogo avança o tempo que passou, e o cronômetro, o trânsito e os adversários não ficam em câmera lenta.
 - A física dos carros roda em passos curtos, de no máximo 1/20 de segundo, mesmo quando o quadro é mais longo. Assim os carros não tremem parados e a direção responde como deve.
 - O som 5.1 do jogo é reduzido para estéreo sem estourar: a música não pende para um lado e um limitador segura os picos quando muitos sons tocam juntos.
@@ -133,7 +134,7 @@ Arquivos na pasta do jogo, ao lado do `default.xex`:
 | `subpasso.txt` | Um número de 0.033 a 0.067: o maior passo da física, em segundos. `0.05` (1/20) é o padrão, `0.0333` (1/30) é o do Xbox original. Maior dá um pouco mais de fps, mas com `0.067` os carros tremem parados |
 | `aspect43.txt` | Arquivo vazio: avisa o jogo que a TV é 4:3 |
 | `sem_widescreen.txt` | Arquivo vazio: 720p em 4:3 |
-| `sem_720p.txt` | Arquivo vazio: saída em 640x480 |
+| `sem_720p.txt` | Arquivo vazio: desenha na resolução original, 720x480. Quase não muda o fps, porque o limite é o processador |
 | `semintro.txt` | Arquivo vazio: pula os vídeos de abertura |
 | `nogamma.txt` | Arquivo vazio: mantém o gamma de saída da TV como está |
 | `debug_buttons.txt` | Arquivo vazio: L3 salva uma captura de depuração, Back muda o gamma |

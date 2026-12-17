@@ -1,5 +1,5 @@
 // MC3 (2026-11-14): traffic and pedestrian density scale, from the PC reference's world_tuning.cpp (same project; there
-// it raises the density, here it can lower it). Every traffic car is AI, physics and dozens of draws a frame, and the
+// it raises the density, here it can lower it). Every traffic car is driving logic, physics and dozens of draws a frame, and the
 // title thread's frame time follows the draw count (ANALISE_FPS.md): fewer cars and peds, more frames.
 //   0x1CB290 sends the level's ambient density to each road's setter 0x2B9670 (thiscall road, float density) and the
 //   pedestrian density to 0x222770 (thiscall manager, float density). The density argument is scaled for the call;

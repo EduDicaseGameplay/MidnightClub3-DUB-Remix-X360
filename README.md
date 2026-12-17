@@ -10,17 +10,18 @@ It's not an emulator and it's not backward compatibility. The game's x86 code is
 
 The smoothest version so far, especially when you're right behind or next to the race opponents:
 
+- The game is now really drawn at 1280x720. Before, it was drawn at 720x480 and only stretched at the end. Plates, signs, buildings, cars and the minimap look much sharper, at the same frame rate on my console.
 - The sound mixer is lighter: engine, traffic and effect sounds (mono) are mixed with whole-number and vector math, four samples at a time. Near the opponents, where 30 to 50 sounds play at once, the mixer now holds the sound lock about a third as long.
 - The game no longer waits behind the sound: the mixer hands the lock straight to the game between one sound and the next, so the game waits 6 to 20 milliseconds every 5 seconds instead of 100 to 350.
 - Clearing memory is faster: the game clears structures and tables (car collision among them) in more than 650 places. That used to be done one word at a time; now it is a single direct clear.
 - Fewer physics steps when the game slows down: the largest physics step is now 1/20 of a second instead of 1/30. Near the opponents the game runs about one physics step less per frame (almost 3 ms saved) and gains about 1 fps everywhere, with no shaking.
 
-The first three were checked against the original code (sound block by block and every memory clear word by word) with no differences.
+The mixer, sound lock and memory clearing changes were checked against the original code (sound block by block and every memory clear word by word) with no differences.
 
 ## Where it stands
 
 - Boots to the menus, career, free roam and races. Music, engine sounds, the HUD, the minimap, the speed blur and the headlights on the road all work.
-- The original 720x480 picture is drawn at full quality and shown at 1280x720, widescreen.
+- The picture is drawn at 1280x720, widescreen (the original was 720x480). The glow of the lights and the blur keep their original size.
 - The race follows real time: when a frame takes longer, the game advances the time that passed, so the race clock, traffic and opponents don't go into slow motion.
 - Car physics runs in short steps of at most 1/20 of a second, even when a frame takes longer. Cars don't shake when stopped and the steering responds the way it should.
 - The game's 5.1 sound is folded to stereo without clipping: the music doesn't lean to one side, and a limiter holds the peaks when many sounds play at once.
@@ -133,7 +134,7 @@ Files in the game folder, next to `default.xex`:
 | `subpasso.txt` | One number from 0.033 to 0.067: the largest physics step, in seconds. `0.05` (1/20) is the default, `0.0333` (1/30) is the original Xbox's. Larger gives a little more fps, but at `0.067` the cars shake when stopped |
 | `aspect43.txt` | Empty file: tells the game the TV is 4:3 |
 | `sem_widescreen.txt` | Empty file: 720p in 4:3 |
-| `sem_720p.txt` | Empty file: 640x480 output |
+| `sem_720p.txt` | Empty file: draws at the original resolution, 720x480. It barely changes the frame rate, because the CPU is the limit |
 | `semintro.txt` | Empty file: skips the intro videos at boot |
 | `nogamma.txt` | Empty file: keeps the TV's output gamma as it is |
 | `debug_buttons.txt` | Empty file: L3 saves a debug capture, Back changes gamma |
